@@ -14005,6 +14005,16 @@ int main(int argc, char** argv) {
         // them in the path's own Impl), so a path that is laid out again - the prompt room, below - has to be armed
         // again.  Both calls start by dropping what they built before, and both leave `err` clear on a decline.
         auto arm_prompt_helpers = [&]() {
+            {
+                std::vector<strata::core::RemoteExperts*> relay_helpers;
+                for (int r = 0; r < drive.d.remote_count; ++r)
+                    relay_helpers.push_back(drive.d.remote[r]);
+                if (!sp.set_remote_helpers(std::move(relay_helpers), err)) {
+                    std::fprintf(stderr, "strata serve: %s - the prompt path keeps no relay helper\n",
+                                 err.c_str());
+                    err.clear();
+                }
+            }
             if (peer.valid() && o.peer_prefill_rows != 0) {
                 const int64_t rows = o.peer_prefill_rows > 0 ? o.peer_prefill_rows : o.prefill_chunk * K / 2;
                 if (!sp.set_peer(&peer, rows, err)) {

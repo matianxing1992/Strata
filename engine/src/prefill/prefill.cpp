@@ -1618,6 +1618,7 @@ struct PrefillWarmer {
 };
 
 struct Prefill::Impl {
+    std::vector<core::RemoteExperts*> remote_helpers;
     const core::WeightTable* wt = nullptr;
     const core::ModelGeometry* g = nullptr;
     core::SessionState* ss = nullptr;
@@ -3540,6 +3541,12 @@ bool peer_layer_i8_ok(int64_t l) {
            strata::kernels::native_expert_i8_prompt(L, (int64_t) 1 << 20);
 }
 }  // namespace
+
+bool Prefill::set_remote_helpers(std::vector<core::RemoteExperts*> helpers, std::string& err) {
+    impl_->remote_helpers = std::move(helpers);
+    (void) err;
+    return true;
+}
 
 bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& err) {
     Impl& m = *impl_;
