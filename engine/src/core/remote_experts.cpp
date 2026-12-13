@@ -87,6 +87,9 @@ struct RelayWorkerState {
     std::array<int64_t, 2> group_ids{};
     std::vector<float> x_snapshot;
     NdnsfEpRelay::Contributions admitted{};
+    bool block_result = false;
+    std::size_t block_rows = 0;
+    std::vector<float> block_values;
     std::string err;
 };
 
@@ -348,13 +351,13 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                 if (relay.block) {
                     NdnsfEpRelay::BlockFrame request;
                     request.experts = req_ids.size();
-                    request.rows = 1;
+                    request.rows = static_cast<std::size_t>(n_tok);
                     request.ids = req_ids;
-                    request.values.assign(w->x_snapshot.begin(),
-                                          w->x_snapshot.begin() + NdnsfEpRelay::WIDTH);
+                    request.values = w->x_snapshot;
                     if (!NdnsfEpRelay::writeBlock(relay.mainFd, request) ||
                         !NdnsfEpRelay::readBlock(relay.remoteFd, admitted_block_in,
-                                                 NdnsfEpRelay::WIDTH) ||
+                                                 static_cast<std::size_t>(n_tok) *
+                                                     NdnsfEpRelay::WIDTH) ||
                         admitted_block_in.experts != request.experts ||
                         admitted_block_in.rows != request.rows ||
                         admitted_block_in.ids != request.ids ||
@@ -440,14 +443,16 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                                         if (relay.block) {
                                             NdnsfEpRelay::BlockFrame result;
                                             result.experts = group_ids.size();
-                                            result.rows = 1;
+                                            result.rows = static_cast<std::size_t>(n_tok);
                                             result.ids = group_ids;
-                                            result.values.assign(computed.values.begin(),
-                                                                 computed.values.end());
+                                            result.values.assign(
+                                                h_out_, h_out_ + group_ids.size() *
+                                                    static_cast<std::size_t>(n_tok) *
+                                                    NdnsfEpRelay::WIDTH);
                                             NdnsfEpRelay::BlockFrame admitted_block_out{};
                                             if (!NdnsfEpRelay::writeBlock(relay.remoteFd, result) ||
                                                 !NdnsfEpRelay::readBlock(relay.mainFd, admitted_block_out,
-                                                                         computed.values.size()) ||
+                                                                         result.values.size()) ||
                                                 admitted_block_out.experts != result.experts ||
                                                 admitted_block_out.rows != result.rows ||
                                                 admitted_block_out.ids != result.ids ||
@@ -461,6 +466,9 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                                                 std::memcpy(admitted_out.values.data(),
                                                             admitted_block_out.values.data(),
                                                             sizeof(admitted_out.values));
+                                                w->block_result = true;
+                                                w->block_rows = admitted_block_out.rows;
+                                                w->block_values = admitted_block_out.values;
                                             }
                                         } else if (!NdnsfEpRelay::writeAll(relay.remoteFd, &computed, sizeof(computed)) ||
                                             !NdnsfEpRelay::readAll(relay.mainFd, &admitted_out, sizeof(admitted_out)) ||
@@ -481,6 +489,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                     w->job_ok = ok;
                     w->err = std::move(local_err);
                     w->admitted = admitted_out;
+                    if (!relay.block) { w->block_result = false; w->block_values.clear(); }
                     w->job_done = true;
                 }
                 w->cv.notify_one();
@@ -508,9 +517,68 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     group_id_.clear(); ptr_.clear(); start_.clear(); dst_.clear(); tok_.clear(); original_row_.clear();
     const auto& relay = NdnsfEpRelay::settings();
     if (!layers_present_[(size_t) layer] ||
-        (relay.requested && (layer != relay.layer || n_tok != 1))) return true;
+        (relay.requested && (layer != relay.layer || (!relay.block && n_tok != 1)))) return true;
     std::size_t selected = 0;
     std::fill(group_of_.begin(), group_of_.begin() + n, -1);
+    std::vector<int32_t> relay_rows;
+    relay_dst_.clear();
+    if (relay.requested) {
+        std::array<int32_t, 2> chosen{};
+        std::size_t chosenCount = 0;
+        for (int64_t i = 0; i < n && chosenCount < 2; ++i) {
+            const int32_t e = ids[i];
+            if ((kind && kind[i] != -1) || e < 0 || e >= n_expert_) continue;
+            const bool resident = primary_res &&
+                primary_res[(size_t) layer * (size_t) n_expert_ + (size_t) e] >= 0;
+            // Same predicate as the verified single-row path.
+            if (resident != relay.requested) continue;
+            if (cache_.slot_of(layer, e) < 0) continue;
+            bool seen = false;
+            for (std::size_t c = 0; c < chosenCount; ++c) if (chosen[c] == e) seen = true;
+            if (seen) continue;
+            chosen[chosenCount++] = e;
+        }
+        if (chosenCount != 2 || H != NdnsfEpRelay::WIDTH) return true;
+        for (int64_t i = 0; i < n; ++i) {
+            const int32_t e = ids[i];
+            if ((kind && kind[i] != -1) || e < 0 || e >= n_expert_) continue;
+            int32_t group = -1;
+            for (std::size_t c = 0; c < chosenCount; ++c) if (chosen[c] == e) group = (int32_t) c;
+            if (group < 0) continue;
+            owned_[(size_t) i] = 1;
+            group_of_[(size_t) i] = group;
+            ++selected;
+            ++computed_;
+        }
+        if (selected == 0) return true;
+        for (std::size_t c = 0; c < chosenCount; ++c) {
+            group_id_.push_back(chosen[c]);
+            ptr_.push_back((unsigned long long) cache_.device_slot(cache_.slot_of(layer, chosen[c])));
+        }
+        for (int64_t i = 0; i < n; ++i) {
+            if (!owned_[(size_t) i]) continue;
+            const int32_t tok = (int32_t) (i / k);
+            if (std::find(relay_rows.begin(), relay_rows.end(), tok) == relay_rows.end())
+                relay_rows.push_back(tok);
+        }
+        std::sort(relay_rows.begin(), relay_rows.end());
+        for (size_t g = 0; g < group_id_.size(); ++g) {
+            start_.push_back((int32_t) dst_.size());
+            for (size_t r = 0; r < relay_rows.size(); ++r) {
+                dst_.push_back((int32_t) dst_.size());
+                tok_.push_back((int32_t) r);
+            }
+        }
+        start_.push_back((int32_t) dst_.size());
+        for (int64_t i = 0; i < n; ++i) {
+            if (!owned_[(size_t) i]) continue;
+            const int32_t tok = (int32_t) (i / k);
+            const auto r = (int32_t) (std::find(relay_rows.begin(), relay_rows.end(), tok) -
+                                      relay_rows.begin());
+            original_row_.push_back((int32_t) i);
+            relay_dst_.push_back((int32_t) (group_of_[(size_t) i] * (int32_t) relay_rows.size() + r));
+        }
+    } else {
     for (int64_t i = 0; i < n; ++i) {
         const int32_t e = ids[i];
         if ((kind && kind[i] != -1) || e < 0 || e >= n_expert_) continue;
@@ -551,6 +619,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
         }
     }
     start_.push_back((int32_t) dst_.size());
+    }
     // Private pinned buffers survive until this GPU has consumed them. The CPU
     // pool can write other output rows without a cross-device race.
     auto* meta = (RemoteMeta*) h_meta_;
@@ -563,7 +632,8 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     if (reduce) remote_opt_->prepare(*this, meta + 1);
     groups_ = (int32_t) group_id_.size();
     if (relay.requested) {
-        if (H != NdnsfEpRelay::WIDTH || original_row_.size() != 2 || group_id_.size() != 2) {
+        if (H != NdnsfEpRelay::WIDTH || group_id_.size() != 2 || relay_rows.empty() ||
+            original_row_.size() != relay_dst_.size()) {
             err = "NDNSF EP: unsupported activation geometry";
             return false;
         }
@@ -579,13 +649,16 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
                 return false;
             }
             w->layer = layer;
-            w->n_tok = n_tok;
+            w->n_tok = (int64_t) relay_rows.size();
             w->n = n;
             w->reduce = reduce;
-            w->req_ids = {ids[original_row_[0]], ids[original_row_[1]]};
+            w->req_ids = {group_id_[0], group_id_[1]};
             w->group_ids = {group_id_[0], group_id_[1]};
-            w->x_snapshot.resize(NdnsfEpRelay::WIDTH);
-            std::memcpy(w->x_snapshot.data(), x, NdnsfEpRelay::WIDTH * sizeof(float));
+            w->x_snapshot.resize(relay_rows.size() * NdnsfEpRelay::WIDTH);
+            for (size_t r = 0; r < relay_rows.size(); ++r)
+                std::memcpy(w->x_snapshot.data() + r * NdnsfEpRelay::WIDTH,
+                            x + (size_t) relay_rows[r] * H,
+                            NdnsfEpRelay::WIDTH * sizeof(float));
             w->job_done = false;
             w->job_ok = false;
             w->err.clear();
@@ -651,6 +724,13 @@ bool RemoteExperts::finish(float* out, std::string& err) {
             return false;
         }
         if (remote_opt_ && remote_opt_->active()) { remote_opt_->accumulate(*this); return true; }
+        if (w->block_result && relay_dst_.size() == original_row_.size()) {
+            const float* block = w->block_values.data();
+            for (size_t i = 0; i < original_row_.size(); ++i)
+                std::memcpy(out + (size_t) original_row_[i] * H,
+                            block + (size_t) relay_dst_[i] * H, (size_t) H * sizeof(float));
+            return true;
+        }
         const float* result = w->admitted.values.data();
         for (size_t i = 0; i < original_row_.size(); ++i)
             std::memcpy(out + (size_t) original_row_[i] * H, result + i * H, (size_t) H * sizeof(float));

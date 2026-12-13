@@ -101,6 +101,7 @@ private:
     std::vector<uint8_t> layers_present_;
     std::vector<int32_t> group_of_, group_id_;
     std::vector<int32_t> start_, dst_, tok_, original_row_;
+    std::vector<int32_t> relay_dst_;
     std::vector<unsigned long long> ptr_;
 };
 
