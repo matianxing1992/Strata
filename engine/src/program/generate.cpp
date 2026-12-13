@@ -71,6 +71,7 @@
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/uma_cache.hpp"
 #include "strata/core/remote_experts.hpp"
+#include "strata/core/ndnsf-ep-relay.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_autonomous_policy.hpp"
 #include "strata/core/peer_experts.hpp"
@@ -5293,6 +5294,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --resident-cpu-experts requires --mmap-experts and a static --expert-profile\n");
         return 2;
     }
+    const auto& ndnsf_ep = strata::core::NdnsfEpRelay::settings();
+    if (ndnsf_ep.requested && (!ndnsf_ep.valid() || !o.serve || multi_gpu ||
+        o.peer_device >= 1 || o.remote_expert_opt || o.expert_cache_remote[0] <= 0 ||
+        o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0 ||
+        o.expert_cache_remote_auto[0])) {
+        std::fprintf(stderr, "strata generate: invalid isolated NDNSF EP relay configuration\n");
+        return 2;
+    }
     const bool remote_caches = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 ||
                                o.expert_cache_remote[2] > 0;
     // A layer split keeps the resident RAM mode: every stage's GPU cache is left out of the RAM copy, and an adaptive
@@ -5303,8 +5312,8 @@ int main(int argc, char** argv) {
     // RemoteExpertOpt::adapt's resident table).  Measured on RX 6800 + RX 6600, Windows (docs/SECOND_GPU.md).
     // the helper-GPU expert caches (--expert-cache-remote, docs/SECOND_GPU.md): CUDA1..3 on one GPU; with a layer
     // split, the visible GPUs no stage runs on, in order
-    int remote_dev[3] = {1, 2, 3};
-    if (primary_device != 0) {
+    int remote_dev[3] = {ndnsf_ep.requested ? primary_device : 1, 2, 3};
+    if (primary_device != 0 && !ndnsf_ep.requested) {
         // STRATA_PRIMARY_DEVICE: the helpers are the visible devices except the primary, in order
         int n_vis = 1;
         if (cudaGetDeviceCount(&n_vis) != cudaSuccess || n_vis < 1) n_vis = 1;
@@ -11136,6 +11145,15 @@ int main(int argc, char** argv) {
             return 2;
         }
         std::vector<std::pair<int32_t, int32_t>> ranked = profile;
+        if (ndnsf_ep.requested) {
+            if (ndnsf_ep.layer >= g.n_layers) {
+                std::fprintf(stderr, "strata generate: NDNSF EP layer exceeds model geometry\n");
+                return 2;
+            }
+            ranked.clear();
+            for (int32_t expert = 0; expert < g.n_expert; ++expert)
+                ranked.emplace_back(ndnsf_ep.layer, expert);
+        }
         if (!stages.empty()) {   // a layer split: CUDA0's share of the profile, then the later stages' pairs no cache holds
             for (auto& st : stages)
                 for (const auto& pr : st->profile)
@@ -14257,6 +14275,16 @@ int main(int argc, char** argv) {
         // them in the path's own Impl), so a path that is laid out again - the prompt room, below - has to be armed
         // again.  Both calls start by dropping what they built before, and both leave `err` clear on a decline.
         auto arm_prompt_helpers = [&]() {
+            {
+                std::vector<strata::core::RemoteExperts*> relay_helpers;
+                for (int r = 0; r < drive.d.remote_count; ++r)
+                    relay_helpers.push_back(drive.d.remote[r]);
+                if (!sp.set_remote_helpers(std::move(relay_helpers), err)) {
+                    std::fprintf(stderr, "strata serve: %s - the prompt path keeps no relay helper\n",
+                                 err.c_str());
+                    err.clear();
+                }
+            }
             if (peer.valid() && o.peer_prefill_rows != 0) {
                 const int64_t rows = o.peer_prefill_rows > 0 ? o.peer_prefill_rows : o.prefill_chunk * K / 2;
                 if (!sp.set_peer(&peer, rows, err)) {
@@ -16510,7 +16538,7 @@ int main(int argc, char** argv) {
         const bool serial_windows = !pipe && !piped_groups;
         const bool tier_lags = !drive.d.usage.empty() && (adapt_nowait() || adapt_lag() > 1);
         drive.d.evict_sync = serial_windows && tier_lags && (adapt_evict_sync() || drive.d.fetch_admit > 0);
-        if (piped_groups && tier_lags && adapt_evict_sync()) {
+        if ((piped_groups && tier_lags && adapt_evict_sync()) || ndnsf_ep.requested) {
             ver.set_always_publish(true);
             for (auto& st : stages) st->ver.set_always_publish(true);
         }

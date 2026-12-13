@@ -23,6 +23,16 @@ Strata has three parts:
   `START-HERE.bat` or `setup.sh`, is setup from a source checkout, for developers. The release paths are the
   installer and `strata launch`.
 
+## Fork branch policy (matianxing1992/Strata)
+
+- This fork maintains **`main` only**. Every change lands on `main`; there is no second long-lived branch.
+- A working branch is temporary. Merge it into `main` as soon as its change is verified, then delete it.
+  `spec285-ep` was merged into `main` for this reason.
+- Consumers pin a `main` commit, never a branch name. A branch name in a recipe or a script is a bug to fix, not a
+  pin to keep.
+- Merge into `main` only after the change builds on the backend it touches and the whole check has run
+  (`python tools/check`); a merge that cannot be built is not merged.
+
 ## Installing Strata for a user
 
 Follow **[docs/AI_SETUP.md](docs/AI_SETUP.md)**. For a user who wants the desktop app, send them to the installer
