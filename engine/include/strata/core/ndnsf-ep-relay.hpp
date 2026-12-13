@@ -5,9 +5,11 @@
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <cstdlib>
 #include <string>
 #include <string_view>
+#include <vector>
 #include <sys/socket.h>
 
 namespace strata::core {
@@ -35,7 +37,9 @@ struct NdnsfEpRelay
       const auto* main = std::getenv("STRATA_NDNSF_EP_MAIN_FD");
       const auto* worker = std::getenv("STRATA_NDNSF_EP_REMOTE_FD");
       const auto* layer = std::getenv("STRATA_NDNSF_EP_LAYER");
+      const auto* block = std::getenv("STRATA_NDNSF_EP_BLOCK");
       relay.requested = main || worker || layer;
+      relay.block = block != nullptr && block[0] == '1';
       relay.mainFd = readNumber(main);
       relay.remoteFd = readNumber(worker);
       relay.layer = readNumber(layer);
@@ -76,7 +80,88 @@ struct NdnsfEpRelay
   }
 
   bool requested = false;
+  bool block = false;
   int mainFd = -1, remoteFd = -1, layer = -1;
+
+  /**
+   * Block framing, byte-compatible with the host relay: a 16-byte little-endian
+   * header (expert count, row count) followed by the expert ids and the values.
+   * A dispatch carries rowCount * WIDTH activations; a return carries
+   * expertCount * rowCount * WIDTH contributions laid out [expert][row].
+   */
+  static constexpr std::size_t MAX_BLOCK_ROWS = 32;
+  static constexpr std::size_t MAX_BLOCK_EXPERTS = 2;
+  static constexpr std::size_t HEADER_BYTES = 16;
+
+  struct BlockFrame
+  {
+    std::size_t experts = 0;
+    std::size_t rows = 0;
+    std::array<std::int64_t, MAX_BLOCK_EXPERTS> ids{};
+    std::vector<float> values;
+  };
+
+  static bool writeBlock(int fd, const BlockFrame& frame)
+  {
+    std::array<std::uint8_t, HEADER_BYTES> header{};
+    const std::uint64_t counts[2] = {static_cast<std::uint64_t>(frame.experts),
+                                     static_cast<std::uint64_t>(frame.rows)};
+    for (std::size_t field = 0; field < 2; ++field)
+      for (std::size_t index = 0; index < 8; ++index)
+        header[field * 8 + index] = static_cast<std::uint8_t>(counts[field] >> (8 * index));
+    if (!writeAll(fd, header.data(), header.size())) return false;
+    if (frame.experts == 0 || frame.experts > MAX_BLOCK_EXPERTS) return false;
+    if (frame.rows == 0 || frame.rows > MAX_BLOCK_ROWS) return false;
+    std::vector<std::uint8_t> bytes(frame.experts * 8 + frame.values.size() * 4);
+    std::size_t offset = 0;
+    for (std::size_t expert = 0; expert < frame.experts; ++expert) {
+      const auto value = static_cast<std::uint64_t>(frame.ids[expert]);
+      for (std::size_t index = 0; index < 8; ++index)
+        bytes[offset + index] = static_cast<std::uint8_t>(value >> (8 * index));
+      offset += 8;
+    }
+    for (const auto number : frame.values) {
+      std::uint32_t bits = 0;
+      std::memcpy(&bits, &number, sizeof(bits));
+      for (std::size_t index = 0; index < 4; ++index)
+        bytes[offset + index] = static_cast<std::uint8_t>(bits >> (8 * index));
+      offset += 4;
+    }
+    return writeAll(fd, bytes.data(), bytes.size());
+  }
+
+  static bool readBlock(int fd, BlockFrame& frame, std::size_t expectedValues)
+  {
+    std::array<std::uint8_t, HEADER_BYTES> header{};
+    if (!readAll(fd, header.data(), header.size())) return false;
+    std::uint64_t counts[2] = {0, 0};
+    for (std::size_t field = 0; field < 2; ++field)
+      for (std::size_t index = 0; index < 8; ++index)
+        counts[field] |= static_cast<std::uint64_t>(header[field * 8 + index]) << (8 * index);
+    frame.experts = static_cast<std::size_t>(counts[0]);
+    frame.rows = static_cast<std::size_t>(counts[1]);
+    if (frame.experts == 0 || frame.experts > MAX_BLOCK_EXPERTS) return false;
+    if (frame.rows == 0 || frame.rows > MAX_BLOCK_ROWS) return false;
+    std::vector<std::uint8_t> bytes(frame.experts * 8 + expectedValues * 4);
+    if (!readAll(fd, bytes.data(), bytes.size())) return false;
+    std::size_t offset = 0;
+    for (std::size_t expert = 0; expert < frame.experts; ++expert) {
+      std::uint64_t value = 0;
+      for (std::size_t index = 0; index < 8; ++index)
+        value |= static_cast<std::uint64_t>(bytes[offset + index]) << (8 * index);
+      offset += 8;
+      frame.ids[expert] = static_cast<std::int64_t>(value);
+    }
+    frame.values.resize(expectedValues);
+    for (auto& number : frame.values) {
+      std::uint32_t bits = 0;
+      for (std::size_t index = 0; index < 4; ++index)
+        bits |= static_cast<std::uint32_t>(bytes[offset + index]) << (8 * index);
+      offset += 4;
+      std::memcpy(&number, &bits, sizeof(number));
+    }
+    return true;
+  }
 
 private:
   static int readNumber(const char* value)

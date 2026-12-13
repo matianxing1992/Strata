@@ -342,16 +342,47 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                 bool ok = true;
                 NdnsfEpRelay::Contributions admitted_out{};
                 NdnsfEpRelay::Activation activation{};
-                activation.ids = req_ids;
-                std::memcpy(activation.values.data(), w->x_snapshot.data(), sizeof(activation.values));
                 NdnsfEpRelay::Activation admitted_in{};
-                if (!NdnsfEpRelay::writeAll(relay.mainFd, &activation, sizeof(activation)) ||
-                    !NdnsfEpRelay::readAll(relay.remoteFd, &admitted_in, sizeof(admitted_in)) ||
-                    admitted_in.ids != activation.ids ||
-                    std::memcmp(admitted_in.values.data(), w->x_snapshot.data(), sizeof(admitted_in.values)) != 0) {
-                    local_err = "NDNSF EP: activation delivery failed";
-                    ok = false;
+                NdnsfEpRelay::BlockFrame admitted_block_in{};
+                bool block_delivered = false;
+                if (relay.block) {
+                    NdnsfEpRelay::BlockFrame request;
+                    request.experts = req_ids.size();
+                    request.rows = 1;
+                    request.ids = req_ids;
+                    request.values.assign(w->x_snapshot.begin(),
+                                          w->x_snapshot.begin() + NdnsfEpRelay::WIDTH);
+                    if (!NdnsfEpRelay::writeBlock(relay.mainFd, request) ||
+                        !NdnsfEpRelay::readBlock(relay.remoteFd, admitted_block_in,
+                                                 NdnsfEpRelay::WIDTH) ||
+                        admitted_block_in.experts != request.experts ||
+                        admitted_block_in.rows != request.rows ||
+                        admitted_block_in.ids != request.ids ||
+                        std::memcmp(admitted_block_in.values.data(), request.values.data(),
+                                    request.values.size() * sizeof(float)) != 0) {
+                        local_err = "NDNSF EP: block activation delivery failed";
+                        ok = false;
+                    } else {
+                        block_delivered = true;
+                        std::memcpy(admitted_in.values.data(), admitted_block_in.values.data(),
+                                    sizeof(admitted_in.values));
+                        admitted_in.ids = admitted_block_in.ids;
+                        activation.ids = admitted_block_in.ids;
+                        std::memcpy(activation.values.data(), admitted_block_in.values.data(),
+                                    sizeof(activation.values));
+                    }
+                } else {
+                    activation.ids = req_ids;
+                    std::memcpy(activation.values.data(), w->x_snapshot.data(), sizeof(activation.values));
+                    if (!NdnsfEpRelay::writeAll(relay.mainFd, &activation, sizeof(activation)) ||
+                        !NdnsfEpRelay::readAll(relay.remoteFd, &admitted_in, sizeof(admitted_in)) ||
+                        admitted_in.ids != activation.ids ||
+                        std::memcmp(admitted_in.values.data(), w->x_snapshot.data(), sizeof(admitted_in.values)) != 0) {
+                        local_err = "NDNSF EP: activation delivery failed";
+                        ok = false;
+                    }
                 }
+                (void) block_delivered;
                 if (ok) {
                     std::memcpy(h_x_, admitted_in.values.data(), sizeof(admitted_in.values));
                     DeviceScope scope(device_);
@@ -406,7 +437,32 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                                         NdnsfEpRelay::Contributions computed{};
                                         computed.ids = group_ids;
                                         std::memcpy(computed.values.data(), h_out_, sizeof(computed.values));
-                                        if (!NdnsfEpRelay::writeAll(relay.remoteFd, &computed, sizeof(computed)) ||
+                                        if (relay.block) {
+                                            NdnsfEpRelay::BlockFrame result;
+                                            result.experts = group_ids.size();
+                                            result.rows = 1;
+                                            result.ids = group_ids;
+                                            result.values.assign(computed.values.begin(),
+                                                                 computed.values.end());
+                                            NdnsfEpRelay::BlockFrame admitted_block_out{};
+                                            if (!NdnsfEpRelay::writeBlock(relay.remoteFd, result) ||
+                                                !NdnsfEpRelay::readBlock(relay.mainFd, admitted_block_out,
+                                                                         computed.values.size()) ||
+                                                admitted_block_out.experts != result.experts ||
+                                                admitted_block_out.rows != result.rows ||
+                                                admitted_block_out.ids != result.ids ||
+                                                std::memcmp(admitted_block_out.values.data(),
+                                                            result.values.data(),
+                                                            result.values.size() * sizeof(float)) != 0) {
+                                                local_err = "NDNSF EP: block contribution delivery failed";
+                                                ok = false;
+                                            } else {
+                                                admitted_out.ids = admitted_block_out.ids;
+                                                std::memcpy(admitted_out.values.data(),
+                                                            admitted_block_out.values.data(),
+                                                            sizeof(admitted_out.values));
+                                            }
+                                        } else if (!NdnsfEpRelay::writeAll(relay.remoteFd, &computed, sizeof(computed)) ||
                                             !NdnsfEpRelay::readAll(relay.mainFd, &admitted_out, sizeof(admitted_out)) ||
                                             admitted_out.ids != computed.ids ||
                                             std::memcmp(admitted_out.values.data(), computed.values.data(), sizeof(admitted_out.values)) != 0) {
