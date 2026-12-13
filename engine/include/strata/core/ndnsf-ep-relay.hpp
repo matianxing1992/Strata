@@ -78,35 +78,6 @@ struct NdnsfEpRelay
   bool requested = false;
   int mainFd = -1, remoteFd = -1, layer = -1;
 
-  /**
-   * Batched framing, byte-compatible with the host relay: every batch starts
-   * with a fixed 8-byte little-endian row count followed by that many fixed
-   * frames. The decode path keeps the single-frame exchange; a prefill block
-   * uses these helpers so one exchange can carry several rows.
-   */
-  static constexpr std::size_t MAX_BATCH_ROWS = 32;
-  static constexpr std::size_t HEADER_BYTES = 8;
-
-  static bool writeBatchHeader(int fd, std::size_t rows)
-  {
-    std::array<std::uint8_t, HEADER_BYTES> bytes{};
-    const auto value = static_cast<std::uint64_t>(rows);
-    for (std::size_t index = 0; index < HEADER_BYTES; ++index)
-      bytes[index] = static_cast<std::uint8_t>(value >> (8 * index));
-    return writeAll(fd, bytes.data(), bytes.size());
-  }
-
-  static bool readBatchHeader(int fd, std::size_t& rows)
-  {
-    std::array<std::uint8_t, HEADER_BYTES> bytes{};
-    if (!readAll(fd, bytes.data(), bytes.size())) return false;
-    std::uint64_t value = 0;
-    for (std::size_t index = 0; index < HEADER_BYTES; ++index)
-      value |= static_cast<std::uint64_t>(bytes[index]) << (8 * index);
-    rows = static_cast<std::size_t>(value);
-    return rows != 0 && rows <= MAX_BATCH_ROWS;
-  }
-
 private:
   static int readNumber(const char* value)
   {
