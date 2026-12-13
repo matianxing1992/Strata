@@ -1,4 +1,5 @@
 #include "strata/core/remote_experts.hpp"
+#include "strata/core/ndnsf-ep-relay.hpp"
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/core/remote_expert_opt.hpp"
 
@@ -11,9 +12,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
 
 namespace strata::core {
 namespace {
@@ -64,6 +70,34 @@ bool check(cudaError_t result, const char* what, std::string& err, int device) {
     err = "CUDA" + std::to_string(device) + " experts: " + what + ": " + cudaGetErrorString(result);
     return false;
 }
+
+struct RelayWorkerState {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::thread thread;
+    bool stop = false;
+    bool has_job = false;
+    bool job_done = false;
+    bool job_ok = false;
+    int64_t layer = -1;
+    int64_t n_tok = 0;
+    int64_t n = 0;
+    bool reduce = false;
+    std::array<int64_t, 2> req_ids{};
+    std::array<int64_t, 2> group_ids{};
+    std::vector<float> x_snapshot;
+    NdnsfEpRelay::Contributions admitted{};
+    std::string err;
+};
+
+std::mutex g_relay_workers_mu;
+std::unordered_map<const RemoteExperts*, std::unique_ptr<RelayWorkerState>> g_relay_workers;
+
+RelayWorkerState* find_relay_worker(const RemoteExperts* owner) {
+    std::lock_guard<std::mutex> lock(g_relay_workers_mu);
+    const auto it = g_relay_workers.find(owner);
+    return it != g_relay_workers.end() ? it->second.get() : nullptr;
+}
 } // namespace
 
 RemoteExperts::~RemoteExperts() { close(); }
@@ -75,7 +109,7 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
         err = "CUDA" + std::to_string(device) + " experts: CUDA device is not visible";
         return false;
     }
-    if (device == primary_device()) {   // the primary may be any visible ordinal; the helper cannot be it
+    if (device == primary_device() && !NdnsfEpRelay::settings().requested) {
         err = "CUDA" + std::to_string(device) + " experts: the helper cannot be the primary device "
                                                  "(STRATA_PRIMARY_DEVICE)";
         return false;
@@ -85,7 +119,7 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
     // before the device's context exists, so first thing; STRATA_REMOTE_SPIN=0 keeps the driver's default.
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     const char* spin = std::getenv("STRATA_REMOTE_SPIN");
-    if (!(spin && spin[0] == '0')) cudaInitDevice(device, cudaDeviceScheduleSpin | cudaDeviceMapHost, 0);
+    if (device != primary_device() && !(spin && spin[0] == '0')) cudaInitDevice(device, cudaDeviceScheduleSpin | cudaDeviceMapHost, 0);
     cudaGetLastError();
 #endif
     // HIP has no cudaInitDevice equivalent; retain its default scheduling policy.
@@ -98,6 +132,25 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
 }
 
 void RemoteExperts::close() {
+    {
+        std::unique_ptr<RelayWorkerState> worker;
+        {
+            std::lock_guard<std::mutex> lock(g_relay_workers_mu);
+            const auto it = g_relay_workers.find(this);
+            if (it != g_relay_workers.end()) {
+                worker = std::move(it->second);
+                g_relay_workers.erase(it);
+            }
+        }
+        if (worker) {
+            {
+                std::lock_guard<std::mutex> lock(worker->mu);
+                worker->stop = true;
+            }
+            worker->cv.notify_all();
+            if (worker->thread.joinable()) worker->thread.join();
+        }
+    }
     if (device_ < 0) return;
     DeviceScope scope(device_);
     if (scope.ok) {
@@ -142,7 +195,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     if (!check(cudaGetDeviceCount(&count), "cudaGetDeviceCount", err, device)) return false;
     if (device < 0 || device >= count || slots <= 0 || ranked.empty() ||
         layers <= 0 || experts <= 0 || claimed.size() != (size_t) layers * (size_t) experts ||
-        device == primary_device()) {   // the helper cannot be the primary device (any visible ordinal)
+        (device == primary_device() && !NdnsfEpRelay::settings().requested)) {
         err = "CUDA" + std::to_string(device) + " experts: need the device, ranked experts and positive slot count";
         return false;
     }
@@ -160,7 +213,9 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     for (const auto& pair : ranked) {
         if (pair.first < 0 || pair.first >= layers || pair.second < 0 || pair.second >= experts) continue;
         const size_t index = (size_t) pair.first * (size_t) experts + (size_t) pair.second;
-        if (primary.slot_of(pair.first, pair.second) < 0 && !claimed[index] && !picked[index]) {
+        const bool resident = primary.slot_of(pair.first, pair.second) >= 0;
+        const bool relay = NdnsfEpRelay::settings().requested;
+        if (resident == relay && !claimed[index] && !picked[index]) {
             const uint64_t bytes = lay.native ? (lay.blob_bytes(pair.first) + 255) / 256 * 256 : lay.max_blob;
             if (auto_size && needed + bytes + (512ull << 20) > free_bytes) break;
             selected.push_back(pair);
@@ -259,6 +314,125 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         layers_present_[(size_t) pair.first] = 1;
         claimed[(size_t) pair.first * (size_t) experts + (size_t) pair.second] = 1;
     }
+    if (NdnsfEpRelay::settings().requested) {
+        auto worker = std::make_unique<RelayWorkerState>();
+        RelayWorkerState* const w = worker.get();
+        w->thread = std::thread([this, w]() {
+            const auto& relay = NdnsfEpRelay::settings();
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            for (;;) {
+                int64_t layer = -1;
+                int64_t n_tok = 0;
+                int64_t n = 0;
+                bool reduce = false;
+                std::array<int64_t, 2> req_ids{};
+                std::array<int64_t, 2> group_ids{};
+                {
+                    std::unique_lock<std::mutex> lock(w->mu);
+                    w->cv.wait(lock, [&]() { return w->stop || w->has_job; });
+                    if (w->stop) return;
+                    layer = w->layer;
+                    n_tok = w->n_tok;
+                    n = w->n;
+                    reduce = w->reduce;
+                    req_ids = w->req_ids;
+                    group_ids = w->group_ids;
+                }
+                std::string local_err;
+                bool ok = true;
+                NdnsfEpRelay::Contributions admitted_out{};
+                NdnsfEpRelay::Activation activation{};
+                activation.ids = req_ids;
+                std::memcpy(activation.values.data(), w->x_snapshot.data(), sizeof(activation.values));
+                NdnsfEpRelay::Activation admitted_in{};
+                if (!NdnsfEpRelay::writeAll(relay.mainFd, &activation, sizeof(activation)) ||
+                    !NdnsfEpRelay::readAll(relay.remoteFd, &admitted_in, sizeof(admitted_in)) ||
+                    admitted_in.ids != activation.ids ||
+                    std::memcmp(admitted_in.values.data(), w->x_snapshot.data(), sizeof(admitted_in.values)) != 0) {
+                    local_err = "NDNSF EP: activation delivery failed";
+                    ok = false;
+                }
+                if (ok) {
+                    std::memcpy(h_x_, admitted_in.values.data(), sizeof(admitted_in.values));
+                    DeviceScope scope(device_);
+                    if (!scope.ok) {
+                        local_err = scope.error(device_);
+                        ok = false;
+                    }
+                    else {
+                        const cudaStream_t s = stream_;
+                        const bool staged =
+                            (zero_copy_ || check(cudaMemcpyAsync(d_x_, h_x_, (size_t) n_tok * H * sizeof(float), cudaMemcpyHostToDevice, s), "copy input", local_err, device_)) &&
+                            check(cudaMemcpyAsync(d_meta_, h_meta_, sizeof(RemoteMeta) + (reduce ? remote_opt_->metadata_bytes() : 0),
+                                                  cudaMemcpyHostToDevice, s), "copy group metadata", local_err, device_);
+                        if (!staged) {
+                            ok = false;
+                        }
+                        else {
+                            if (lay.native) {
+                                const auto& fmt = lay.fmt[(size_t) layer];
+                                const float* xe = zero_copy_ ? z_x_ : d_x_;
+                                if (fmt.had_gu) {
+                                    strata::kernels::hadamard_rows(xe, d_xr_, n_tok, H, fmt.had_block, d_sx_, s);
+                                    xe = d_xr_;
+                                }
+                                strata::kernels::quantize_q8_1_rows(xe, n_tok, H, d_q8_, s);
+                                auto L = strata::kernels::native_expert_layout(fmt.gu_type, fmt.d_type, fmt.n_embd, fmt.n_ff);
+                                if (fmt.had_d) { L.had_block = fmt.had_block; L.d_signs = d_sh_; }
+                                strata::kernels::native_expert_grouped(L, d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
+                                                                       groups_, (int64_t) dst_.size(), d_q8_, d_scratch_, zero_copy_ && !reduce ? z_out_ : d_out_, s);
+                            } else {
+                                strata::kernels::quantize_q8_0_scaled(zero_copy_ ? z_x_ : d_x_, d_q8_, d_scales_, n_tok * H, s);
+                                strata::kernels::moe_grouped_s2_window(d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
+                                                                       groups_, (int64_t) dst_.size(), d_q8_, d_scales_, d_scratch_, zero_copy_ && !reduce ? z_out_ : d_out_, s,
+                                                                       (int) n_tok);
+                            }
+                            const uint64_t compact_bytes = (uint64_t) (reduce ? n_tok : dst_.size()) * H * sizeof(float);
+                            if (reduce) {
+                                if (!remote_opt_->reduce(*this, (RemoteMeta*) d_meta_ + 1, local_err)) ok = false;
+                            } else if (!zero_copy_ && !check(cudaMemcpyAsync(h_out_, d_out_, (size_t) compact_bytes, cudaMemcpyDeviceToHost, s),
+                                       "copy results", local_err, device_)) {
+                                ok = false;
+                            }
+                            if (ok) {
+                                if (!check(cudaStreamSynchronize(s), "finish", local_err, device_)) {
+                                    ok = false;
+                                }
+                                else {
+                                    ++launched_layers_;
+                                    returned_bytes_ += compact_bytes;
+                                    full_row_bytes_ += (uint64_t) n * H * sizeof(float);
+                                    if (!reduce) {
+                                        NdnsfEpRelay::Contributions computed{};
+                                        computed.ids = group_ids;
+                                        std::memcpy(computed.values.data(), h_out_, sizeof(computed.values));
+                                        if (!NdnsfEpRelay::writeAll(relay.remoteFd, &computed, sizeof(computed)) ||
+                                            !NdnsfEpRelay::readAll(relay.mainFd, &admitted_out, sizeof(admitted_out)) ||
+                                            admitted_out.ids != computed.ids ||
+                                            std::memcmp(admitted_out.values.data(), computed.values.data(), sizeof(admitted_out.values)) != 0) {
+                                            local_err = "NDNSF EP: contribution delivery failed";
+                                            ok = false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lock(w->mu);
+                    w->has_job = false;
+                    w->job_ok = ok;
+                    w->err = std::move(local_err);
+                    w->admitted = admitted_out;
+                    w->job_done = true;
+                }
+                w->cv.notify_one();
+            }
+        });
+        std::lock_guard<std::mutex> lock(g_relay_workers_mu);
+        g_relay_workers[this] = std::move(worker);
+    }
     return true;
 }
 
@@ -276,15 +450,22 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     }
     std::fill(owned_.begin(), owned_.begin() + n, 0);
     group_id_.clear(); ptr_.clear(); start_.clear(); dst_.clear(); tok_.clear(); original_row_.clear();
-    if (!layers_present_[(size_t) layer]) return true;
+    const auto& relay = NdnsfEpRelay::settings();
+    if (!layers_present_[(size_t) layer] ||
+        (relay.requested && (layer != relay.layer || n_tok != 1))) return true;
+    std::size_t selected = 0;
     std::fill(group_of_.begin(), group_of_.begin() + n, -1);
     for (int64_t i = 0; i < n; ++i) {
         const int32_t e = ids[i];
-        if ((kind && kind[i] != -1) || e < 0 || e >= n_expert_ ||
-            (primary_res && primary_res[(size_t) layer * (size_t) n_expert_ + (size_t) e] >= 0)) continue;
+        if ((kind && kind[i] != -1) || e < 0 || e >= n_expert_) continue;
+        const bool resident = primary_res &&
+            primary_res[(size_t) layer * (size_t) n_expert_ + (size_t) e] >= 0;
+        if (resident != relay.requested) continue;
         const int32_t slot = cache_.slot_of(layer, e);
         if (slot < 0) continue;
+        if (relay.requested && selected == 2) break;
         owned_[(size_t) i] = 1;
+        ++selected;
         int32_t group = -1;
         for (size_t g = 0; g < group_id_.size(); ++g)
             if (group_id_[g] == e) { group = (int32_t) g; break; }
@@ -297,6 +478,12 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
         ++computed_;
     }
     if (group_id_.empty()) return true;
+    if (relay.requested && selected != 2) {
+        std::fill(owned_.begin(), owned_.begin() + n, 0);
+        group_id_.clear();
+        computed_ -= selected;
+        return true;
+    }
     for (size_t g = 0; g < group_id_.size(); ++g) {
         start_.push_back((int32_t) dst_.size());
         for (int64_t i = 0; i < n; ++i) if (group_of_[(size_t) i] == (int32_t) g) {
@@ -310,7 +497,6 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     start_.push_back((int32_t) dst_.size());
     // Private pinned buffers survive until this GPU has consumed them. The CPU
     // pool can write other output rows without a cross-device race.
-    std::memcpy(h_x_, x, (size_t) n_tok * H * sizeof(float));
     auto* meta = (RemoteMeta*) h_meta_;
     std::memcpy(meta->ptr, ptr_.data(), ptr_.size() * sizeof(ptr_[0]));
     std::memcpy(meta->start, start_.data(), start_.size() * sizeof(start_[0]));
@@ -319,9 +505,42 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     meta->count = (int32_t) group_id_.size();
     const bool reduce = remote_opt_ && remote_opt_->active();
     if (reduce) remote_opt_->prepare(*this, meta + 1);
+    groups_ = (int32_t) group_id_.size();
+    if (relay.requested) {
+        if (H != NdnsfEpRelay::WIDTH || original_row_.size() != 2 || group_id_.size() != 2) {
+            err = "NDNSF EP: unsupported activation geometry";
+            return false;
+        }
+        RelayWorkerState* const w = find_relay_worker(this);
+        if (!w) {
+            err = "NDNSF EP: relay worker is not running";
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(w->mu);
+            if (w->has_job) {
+                err = "NDNSF EP: previous relay job is still active";
+                return false;
+            }
+            w->layer = layer;
+            w->n_tok = n_tok;
+            w->n = n;
+            w->reduce = reduce;
+            w->req_ids = {ids[original_row_[0]], ids[original_row_[1]]};
+            w->group_ids = {group_id_[0], group_id_[1]};
+            w->x_snapshot.resize(NdnsfEpRelay::WIDTH);
+            std::memcpy(w->x_snapshot.data(), x, NdnsfEpRelay::WIDTH * sizeof(float));
+            w->job_done = false;
+            w->job_ok = false;
+            w->err.clear();
+            w->has_job = true;
+        }
+        w->cv.notify_one();
+        return true;
+    }
+    std::memcpy(h_x_, x, (size_t) n_tok * H * sizeof(float));
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }
-    groups_ = (int32_t) group_id_.size();
     const cudaStream_t s = stream_;
     const bool staged =
         (zero_copy_ || check(cudaMemcpyAsync(d_x_, h_x_, (size_t) n_tok * H * sizeof(float), cudaMemcpyHostToDevice, s), "copy input", err, device_)) &&
@@ -360,6 +579,27 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
 
 bool RemoteExperts::finish(float* out, std::string& err) {
     if (group_id_.empty()) return true;
+    const auto& relay = NdnsfEpRelay::settings();
+    if (relay.requested) {
+        RelayWorkerState* const w = find_relay_worker(this);
+        if (!w) {
+            err = "NDNSF EP: relay worker is not running";
+            return false;
+        }
+        const auto w0 = std::chrono::steady_clock::now();
+        std::unique_lock<std::mutex> lock(w->mu);
+        w->cv.wait(lock, [&]() { return w->job_done; });
+        ms_wait_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
+        if (!w->job_ok) {
+            err = w->err.empty() ? "NDNSF EP: worker failed" : w->err;
+            return false;
+        }
+        if (remote_opt_ && remote_opt_->active()) { remote_opt_->accumulate(*this); return true; }
+        const float* result = w->admitted.values.data();
+        for (size_t i = 0; i < original_row_.size(); ++i)
+            std::memcpy(out + (size_t) original_row_[i] * H, result + i * H, (size_t) H * sizeof(float));
+        return true;
+    }
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }
     const auto w0 = std::chrono::steady_clock::now();
