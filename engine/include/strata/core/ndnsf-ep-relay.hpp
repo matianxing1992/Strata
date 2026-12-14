@@ -38,11 +38,27 @@ struct NdnsfEpRelay
       const auto* worker = std::getenv("STRATA_NDNSF_EP_REMOTE_FD");
       const auto* layer = std::getenv("STRATA_NDNSF_EP_LAYER");
       const auto* block = std::getenv("STRATA_NDNSF_EP_BLOCK");
+      const auto* partition = std::getenv("STRATA_NDNSF_EP_PARTITION");
+      const auto* role = std::getenv("STRATA_NDNSF_EP_ROLE");
+      const auto* peerComputes = std::getenv("STRATA_NDNSF_EP_PEER_COMPUTES");
+      const auto* noAdmission = std::getenv("STRATA_NDNSF_EP_NO_ADMISSION");
       relay.requested = main || worker || layer;
       relay.block = block != nullptr && block[0] == '1';
       relay.mainFd = readNumber(main);
       relay.remoteFd = readNumber(worker);
       relay.layer = readNumber(layer);
+      if (partition != nullptr) {
+        // "I/N": this role's share of the experts; the peer holds the rest.
+        const std::string_view text(partition);
+        const auto slash = text.find('/');
+        if (slash != std::string_view::npos) {
+          relay.partitionIndex = readNumber(std::string(text.substr(0, slash)).c_str());
+          relay.partitionCount = readNumber(std::string(text.substr(slash + 1)).c_str());
+        }
+      }
+      relay.remoteRole = role != nullptr && std::string(role) == "remote";
+      relay.peerComputes = peerComputes != nullptr && peerComputes[0] == '1';
+      relay.noAdmission = noAdmission != nullptr && noAdmission[0] == '1';
       return relay;
     }();
     return value;
@@ -82,6 +98,16 @@ struct NdnsfEpRelay
   bool requested = false;
   bool block = false;
   int mainFd = -1, remoteFd = -1, layer = -1;
+  int partitionIndex = 0, partitionCount = 1;
+  bool remoteRole = false;    ///< this process serves relayed blocks instead of dispatching
+  bool peerComputes = false;  ///< the peer computes; this role waits for its contributions
+  bool noAdmission = false;   ///< skip the separate admission round trip (engine-side cost probe)
+
+  /** True when this role owns the expert (two-role partition). */
+  bool owns(int64_t expert) const
+  {
+    return partitionCount <= 1 || (expert % partitionCount) == partitionIndex;
+  }
 
   /**
    * Block framing, byte-compatible with the host relay: a 16-byte little-endian

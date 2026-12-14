@@ -933,6 +933,10 @@ struct Options {
     /// true is that the ADMISSION POLICY gave every slot to the first position, which is why the earlier
     /// measurement found nothing - see `expert_cache_per_layer`.
     int expert_cache = 0;
+    // Spec 285 two-role EP: keep only this process's share of the ranked
+    // (layer, expert) pairs, so two processes hold disjoint hot sets.
+    int expert_partition_index = 0;
+    int expert_partition_count = 1;
     std::array<int, 3> expert_cache_remote{}; ///< CUDA1..3 slots; CUDA0 keeps dense/state/MTP
     std::array<bool, 3> expert_cache_remote_auto{};
     bool remote_expert_opt = false; ///< optional optimization of the existing remote-expert decode path
@@ -4200,6 +4204,17 @@ int main(int argc, char** argv) {
         // The chain continues here in a second statement: one chain of 120+ `else if` passed MSVC's limit of 128
         // nested blocks (C1061).  The order of the tests and what each does are unchanged.
         if (!parsed) {
+        if (a == "--expert-partition") {
+            const std::string v = next("--expert-partition");
+            const auto slash = v.find('/');
+            if (slash == std::string::npos) {
+                std::fprintf(stderr, "strata generate: --expert-partition wants I/N\n");
+                return 2;
+            }
+            o.expert_partition_index = std::atoi(v.substr(0, slash).c_str());
+            o.expert_partition_count = std::atoi(v.substr(slash + 1).c_str());
+            continue;
+        }
         if (a == "--expert-cache") {
             const std::string v = next("--expert-cache");
             o.expert_cache = (v == "auto") ? -1 : std::atoi(v.c_str());
@@ -5295,10 +5310,16 @@ int main(int argc, char** argv) {
         return 2;
     }
     const auto& ndnsf_ep = strata::core::NdnsfEpRelay::settings();
-    if (ndnsf_ep.requested && (!ndnsf_ep.valid() || !o.serve || multi_gpu ||
-        o.peer_device >= 1 || o.remote_expert_opt || o.expert_cache_remote[0] <= 0 ||
-        o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0 ||
-        o.expert_cache_remote_auto[0])) {
+    // Two-role EP (Spec 285): each role is its own process on its own GPU with
+    // its own partition, so the single-process helper-on-primary shape is not
+    // required. The peer/remote-opt combinations stay out of scope.
+    const bool two_role = o.expert_partition_count > 1;
+    if (ndnsf_ep.requested && (!ndnsf_ep.valid() || !o.serve ||
+        (!two_role && multi_gpu) ||
+        o.peer_device >= 1 || o.remote_expert_opt ||
+        (!two_role && (o.expert_cache_remote[0] <= 0 ||
+                       o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0 ||
+                       o.expert_cache_remote_auto[0])))) {
         std::fprintf(stderr, "strata generate: invalid isolated NDNSF EP relay configuration\n");
         return 2;
     }
@@ -5779,6 +5800,11 @@ int main(int argc, char** argv) {
     }
     if (o.native_ple_key && (o.native_dense_gguf.empty() || o.no_ple)) {
         std::fprintf(stderr, "strata generate: --native-ple-key requires PLE and --native-dense-gguf\n");
+        return 2;
+    }
+    if (o.expert_partition_count < 1 || o.expert_partition_index < 0 ||
+        o.expert_partition_index >= o.expert_partition_count) {
+        std::fprintf(stderr, "strata generate: --expert-partition wants 0 <= I < N\n");
         return 2;
     }
     if (o.cpu_oracle_q8_0 && (o.expert_cache != 0 || !o.expert_profile.empty())) {
@@ -9881,6 +9907,11 @@ int main(int argc, char** argv) {
     // numbers if the slots do not fit, instead of handing back a cache smaller than it was asked for.
     mem_mark("the weights, the session and the drafter");
     strata::core::ExpertCache xcache;
+    if (o.expert_partition_count > 1) {
+        // Spec 285 two-role EP: this role never admits an expert outside its
+        // share, so the adaptive tier cannot drift into the peer role's set.
+        xcache.set_partition(o.expert_partition_index, o.expert_partition_count);
+    }
     // THE HEAD BEFORE THE CACHE: the native head and the logits are allocated above, before the expert arena (#620)
     const bool auto_cache = o.expert_cache < 0;
     bool reserve_adapted = false;   // #496: the auto sizing lowered the reserve so a small card's cache fits
@@ -11174,6 +11205,19 @@ int main(int argc, char** argv) {
                         ranked.emplace_back((int32_t) l, (int32_t) e);
             std::fprintf(stderr, "strata generate: remote ranking: %zu profiled pairs, "
                                  "%zu other pairs to fill CUDA1..3\n", profile.size(), ranked.size() - profile.size());
+        }
+        if (o.expert_partition_count > 1) {
+            // Spec 285 two-role EP: the hard constraint lives in
+            // ExpertCache::admits(); keep the ranked list consistent with it so
+            // slot planning sees this role's share only.
+            std::vector<std::pair<int32_t, int32_t>> share;
+            share.reserve(ranked.size() / (size_t) o.expert_partition_count + 1);
+            for (const auto& pair : ranked)
+                if ((pair.second % o.expert_partition_count) == o.expert_partition_index)
+                    share.push_back(pair);
+            std::fprintf(stderr, "strata generate: expert partition %d/%d keeps %zu of %zu ranked pairs\n",
+                         o.expert_partition_index, o.expert_partition_count, share.size(), ranked.size());
+            ranked = std::move(share);
         }
         std::array<std::vector<std::pair<int32_t, int32_t>>, 3> by_device;
         if (multi_remote) {

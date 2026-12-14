@@ -5573,10 +5573,17 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 return;
             }
             int found = 0;
+            const bool two_role = ndnsf_ep.partitionCount > 1;
             for (int64_t i = 0; i < k && found < 2; ++i) {
                 const int32_t expert = ids[i];
-                if (expert >= 0 && expert < d.n_expert &&
-                    d.host_res[(size_t) d.layers * d.n_expert + expert] >= 0 &&
+                if (expert < 0 || expert >= d.n_expert) continue;
+                if (two_role) {
+                    // The peer role holds every expert outside this role's
+                    // share, so those are the ones to relay.
+                    if (!ndnsf_ep.owns(expert)) ep_ids[found++] = expert;
+                    continue;
+                }
+                if (d.host_res[(size_t) d.layers * d.n_expert + expert] >= 0 &&
                     d.remote[0]->holds(d.layers, expert)) ep_ids[found++] = expert;
             }
             if (found != 2) ep_ids[0] = ep_ids[1] = -1;

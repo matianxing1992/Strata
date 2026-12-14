@@ -159,6 +159,19 @@ public:
     /// sweep) and a placeholder policy would set the hit rate that everything downstream is then sized against.
     int32_t admit(int64_t layer, int64_t expert);
 
+    /// Spec 285 two-role EP: restrict this cache to one share of the experts.
+    /// A pair outside the share is never admitted, so the adaptive tier cannot
+    /// drift into the peer role's set. count 1 (the default) admits everything.
+    void set_partition(int index, int count)
+    {
+        partition_index_ = index;
+        partition_count_ = count;
+    }
+    bool admits(int64_t expert) const
+    {
+        return partition_count_ <= 1 || (expert % partition_count_) == partition_index_;
+    }
+
     /// Publish a same-layer replacement after its slot copy has completed.
     void replace(int64_t layer, int32_t old_expert, int32_t new_expert) {
         auto& old = residency_[(size_t) layer * n_expert_ + old_expert];
@@ -263,6 +276,8 @@ public:
     }
 
 private:
+    int partition_index_ = 0;
+    int partition_count_ = 1;
 #if defined(STRATA_USE_HIP)
     bool ensure_blocking_staging(std::size_t bytes, std::string& err);
     uint8_t* blocking_staging_ = nullptr;
