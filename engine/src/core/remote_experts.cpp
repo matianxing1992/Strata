@@ -349,7 +349,24 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                 bool reduce = false;
                 std::array<int64_t, 2> req_ids{};
                 std::array<int64_t, 2> group_ids{};
-                {
+                if (relay.remoteRole) {
+                    // Peer role: a dispatch frame is the job.
+                    NdnsfEpRelay::BlockFrame incoming;
+                    if (!NdnsfEpRelay::readBlock(relay.mainFd, incoming,
+                                                 incoming.rows * NdnsfEpRelay::WIDTH)) {
+                        return;   // the main role closed the channel
+                    }
+                    layer = relay.layer;
+                    n_tok = static_cast<int64_t>(incoming.rows);
+                    n = n_tok * static_cast<int64_t>(incoming.experts);
+                    reduce = false;
+                    for (std::size_t i = 0; i < incoming.experts && i < req_ids.size(); ++i) {
+                        req_ids[i] = incoming.ids[i];
+                        group_ids[i] = incoming.ids[i];
+                    }
+                    w->x_snapshot.assign(incoming.values.begin(), incoming.values.end());
+                }
+                else {
                     std::unique_lock<std::mutex> lock(w->mu);
                     w->cv.wait(lock, [&]() { return w->stop || w->has_job; });
                     if (w->stop) return;
@@ -367,23 +384,44 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                 NdnsfEpRelay::Activation admitted_in{};
                 NdnsfEpRelay::BlockFrame admitted_block_in{};
                 bool block_delivered = false;
-                if (relay.block) {
+                if (relay.remoteRole) {
+                    // Peer role: admit the dispatch the main role just sent.
+                    NdnsfEpRelay::BlockFrame admitted_frame;
+                    admitted_frame.experts = req_ids.size();
+                    admitted_frame.rows = static_cast<std::size_t>(n_tok);
+                    admitted_frame.ids = req_ids;
+                    admitted_frame.values = w->x_snapshot;
+                    if (!NdnsfEpRelay::writeBlock(relay.remoteFd, admitted_frame)) {
+                        local_err = "NDNSF EP: peer admission delivery failed";
+                        ok = false;
+                    }
+                    admitted_in.ids = req_ids;
+                    std::memcpy(admitted_in.values.data(), w->x_snapshot.data(),
+                                sizeof(admitted_in.values));
+                } else if (relay.block) {
                     NdnsfEpRelay::BlockFrame request;
                     request.experts = req_ids.size();
                     request.rows = static_cast<std::size_t>(n_tok);
                     request.ids = req_ids;
                     request.values = w->x_snapshot;
                     if (!NdnsfEpRelay::writeBlock(relay.mainFd, request) ||
-                        !NdnsfEpRelay::readBlock(relay.remoteFd, admitted_block_in,
-                                                 static_cast<std::size_t>(n_tok) *
-                                                     NdnsfEpRelay::WIDTH) ||
-                        admitted_block_in.experts != request.experts ||
-                        admitted_block_in.rows != request.rows ||
-                        admitted_block_in.ids != request.ids ||
-                        std::memcmp(admitted_block_in.values.data(), request.values.data(),
-                                    request.values.size() * sizeof(float)) != 0) {
+                        (!relay.noAdmission &&
+                         (!NdnsfEpRelay::readBlock(relay.remoteFd, admitted_block_in,
+                                                   static_cast<std::size_t>(n_tok) *
+                                                       NdnsfEpRelay::WIDTH) ||
+                          admitted_block_in.experts != request.experts ||
+                          admitted_block_in.rows != request.rows ||
+                          admitted_block_in.ids != request.ids ||
+                          std::memcmp(admitted_block_in.values.data(), request.values.data(),
+                                      request.values.size() * sizeof(float)) != 0))) {
                         local_err = "NDNSF EP: block activation delivery failed";
                         ok = false;
+                    } else if (relay.noAdmission) {
+                        block_delivered = true;
+                        admitted_in.ids = request.ids;
+                        std::memcpy(admitted_in.values.data(), request.values.data(),
+                                    sizeof(admitted_in.values));
+                        activation.ids = request.ids;
                     } else {
                         block_delivered = true;
                         std::memcpy(admitted_in.values.data(), admitted_block_in.values.data(),
@@ -405,7 +443,23 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                     }
                 }
                 (void) block_delivered;
-                if (ok) {
+                if (ok && relay.peerComputes) {
+                    // The peer role computes these experts; wait for its frame.
+                    NdnsfEpRelay::BlockFrame peer;
+                    const std::size_t expected =
+                        group_ids.size() * static_cast<std::size_t>(n_tok) * NdnsfEpRelay::WIDTH;
+                    if (!NdnsfEpRelay::readBlock(relay.remoteFd, peer, expected) ||
+                        peer.experts != group_ids.size() ||
+                        peer.rows != static_cast<std::size_t>(n_tok) || peer.ids != group_ids) {
+                        local_err = "NDNSF EP: peer contribution frame invalid";
+                        ok = false;
+                    } else {
+                        admitted_out.ids = peer.ids;
+                        w->block_result = true;
+                        w->block_rows = peer.rows;
+                        w->block_values = peer.values;
+                    }
+                } else if (ok) {
                     std::memcpy(h_x_, admitted_in.values.data(), sizeof(admitted_in.values));
                     DeviceScope scope(device_);
                     if (!scope.ok) {
@@ -459,7 +513,28 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                                         NdnsfEpRelay::Contributions computed{};
                                         computed.ids = group_ids;
                                         std::memcpy(computed.values.data(), h_out_, sizeof(computed.values));
-                                        if (relay.block) {
+                                        if (relay.remoteRole) {
+                                            // Peer role: publish the computed
+                                            // contributions and move on; the main
+                                            // role does not echo them back.
+                                            NdnsfEpRelay::BlockFrame result;
+                                            result.experts = group_ids.size();
+                                            result.rows = static_cast<std::size_t>(n_tok);
+                                            result.ids = group_ids;
+                                            result.values.assign(
+                                                h_out_, h_out_ + group_ids.size() *
+                                                    static_cast<std::size_t>(n_tok) *
+                                                    NdnsfEpRelay::WIDTH);
+                                            if (!NdnsfEpRelay::writeBlock(relay.remoteFd, result)) {
+                                                local_err = "NDNSF EP: peer contribution delivery failed";
+                                                ok = false;
+                                            } else {
+                                                admitted_out.ids = group_ids;
+                                                w->block_result = true;
+                                                w->block_rows = result.rows;
+                                                w->block_values = result.values;
+                                            }
+                                        } else if (relay.block) {
                                             NdnsfEpRelay::BlockFrame result;
                                             result.experts = group_ids.size();
                                             result.rows = static_cast<std::size_t>(n_tok);
