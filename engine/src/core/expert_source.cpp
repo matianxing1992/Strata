@@ -5565,7 +5565,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // helper experts per layer-window moved to PCIe, 59 ms per window against 34 ms)
         const auto& ndnsf_ep = NdnsfEpRelay::settings();
         int32_t ep_ids[4]{-1, -1, -1, -1};
-        if (ndnsf_ep.requested && n_tok == 1 && d.remote_count == 1 && d.layers == ndnsf_ep.layer) {
+        if (ndnsf_ep.requested && n_tok == 1 && d.remote_count == 1 && (ndnsf_ep.layer < 0 || d.layers == ndnsf_ep.layer)) {
             if (d.plan->device_hits_only) {
                 d.failed = true;
                 d.fail = "NDNSF EP needs host planning to exclude the relocated experts";

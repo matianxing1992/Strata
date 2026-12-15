@@ -11194,9 +11194,11 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: NDNSF EP layer exceeds model geometry\n");
                 return 2;
             }
-            ranked.clear();
-            for (int32_t expert = 0; expert < g.n_expert; ++expert)
-                ranked.emplace_back(ndnsf_ep.layer, expert);
+            if (ndnsf_ep.layer >= 0) {
+                ranked.clear();
+                for (int32_t expert = 0; expert < g.n_expert; ++expert)
+                    ranked.emplace_back(ndnsf_ep.layer, expert);
+            }
         }
         if (!stages.empty()) {   // a layer split: CUDA0's share of the profile, then the later stages' pairs no cache holds
             for (auto& st : stages)

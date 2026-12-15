@@ -67,7 +67,7 @@ struct NdnsfEpRelay
 
   bool valid() const
   {
-    return layer >= 0 && mainFd != remoteFd && socketOk(mainFd) && socketOk(remoteFd);
+    return (layer >= 0 || layer == -1) && mainFd != remoteFd && socketOk(mainFd) && socketOk(remoteFd);
   }
 
   static bool writeAll(int fd, const void* buffer, std::size_t size)
