@@ -5581,7 +5581,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     // Only relay experts the helper actually holds. Everything else
                     // must stay on the primary plan, including primary GPU/PCIe fallback.
                     if (!ndnsf_ep.owns(expert) && d.remote_count > 0 &&
-                        d.remote[0]->holds(d.layers, expert))
+                        (std::getenv("STRATA_NDNSF_EP_TRUE_EP") != nullptr ||
+                         d.remote[0]->holds(d.layers, expert)))
                         ep_ids[found++] = expert;
                     continue;
                 }

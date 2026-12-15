@@ -737,7 +737,8 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
             // A partitioned helper holds the role's own set; the primary
             // residency predicate describes the dispatcher's other half.
             if (relay.partitionCount <= 1 && resident != relay.requested) continue;
-            if (cache_.slot_of(layer, e) < 0) continue;
+            const bool trueEpDispatcher = std::getenv("STRATA_NDNSF_EP_TRUE_EP") != nullptr && relay.partitionCount > 1 && !relay.remoteRole;
+            if (!trueEpDispatcher && cache_.slot_of(layer, e) < 0) continue;
             bool seen = false;
             for (std::size_t c = 0; c < chosenCount; ++c) if (chosen[c] == e) seen = true;
             if (seen) continue;
@@ -765,7 +766,9 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
         if (selected == 0) return true;
         for (std::size_t c = 0; c < chosenCount; ++c) {
             group_id_.push_back(chosen[c]);
-            ptr_.push_back((unsigned long long) cache_.device_slot(cache_.slot_of(layer, chosen[c])));
+            const int32_t slot = cache_.slot_of(layer, chosen[c]);
+            ptr_.push_back(slot >= 0
+                ? (unsigned long long) cache_.device_slot(slot) : 0ULL);
         }
         for (int64_t i = 0; i < n; ++i) {
             if (!owned_[(size_t) i]) continue;

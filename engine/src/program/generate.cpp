@@ -10691,6 +10691,7 @@ int main(int argc, char** argv) {
     NibbleCache nib_x;
     std::vector<NibbleCache> nib_st;
     nib_st.reserve(stages.size());
+    const auto allProfile = profile;
     if (!profile.empty() && o.expert_partition_count > 1) {
         // Spec 285 two-role EP: the primary cache must only see this role's
         // share.  Filtering before the profile fill also keeps the fill loop
@@ -11198,6 +11199,9 @@ int main(int argc, char** argv) {
                 ranked.clear();
                 for (int32_t expert = 0; expert < g.n_expert; ++expert)
                     ranked.emplace_back(ndnsf_ep.layer, expert);
+            }
+            else if (std::getenv("STRATA_NDNSF_EP_TRUE_EP") != nullptr) {
+                ranked = allProfile;
             }
         }
         if (!stages.empty()) {   // a layer split: CUDA0's share of the profile, then the later stages' pairs no cache holds
