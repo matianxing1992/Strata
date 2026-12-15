@@ -17,7 +17,7 @@ namespace strata::core {
 struct NdnsfEpRelay
 {
   static constexpr std::size_t WIDTH = 2048;
-  static constexpr std::size_t MAX_BLOCK_EXPERTS = 2;
+  static constexpr std::size_t MAX_BLOCK_EXPERTS = 4;
   struct Activation
   {
     std::array<std::int64_t, MAX_BLOCK_EXPERTS> ids;
