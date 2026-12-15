@@ -17,19 +17,20 @@ namespace strata::core {
 struct NdnsfEpRelay
 {
   static constexpr std::size_t WIDTH = 2048;
-  static constexpr std::size_t MAX_BLOCK_EXPERTS = 4;
+  static constexpr std::size_t MAX_BLOCK_EXPERTS = 8;
+  static constexpr std::size_t FIXED_EXPERTS = 4;
   struct Activation
   {
-    std::array<std::int64_t, MAX_BLOCK_EXPERTS> ids;
+    std::array<std::int64_t, FIXED_EXPERTS> ids;
     std::array<float, WIDTH> values;
   };
   struct Contributions
   {
-    std::array<std::int64_t, MAX_BLOCK_EXPERTS> ids;
-    std::array<float, MAX_BLOCK_EXPERTS * WIDTH> values;
+    std::array<std::int64_t, FIXED_EXPERTS> ids;
+    std::array<float, FIXED_EXPERTS * WIDTH> values;
   };
-  static_assert(sizeof(Activation) == MAX_BLOCK_EXPERTS * sizeof(std::int64_t) + WIDTH * sizeof(float));
-  static_assert(sizeof(Contributions) == MAX_BLOCK_EXPERTS * sizeof(std::int64_t) + MAX_BLOCK_EXPERTS * WIDTH * sizeof(float));
+  static_assert(sizeof(Activation) == FIXED_EXPERTS * sizeof(std::int64_t) + WIDTH * sizeof(float));
+  static_assert(sizeof(Contributions) == FIXED_EXPERTS * sizeof(std::int64_t) + FIXED_EXPERTS * WIDTH * sizeof(float));
 
   static const NdnsfEpRelay& settings()
   {
@@ -43,6 +44,8 @@ struct NdnsfEpRelay
       const auto* role = std::getenv("STRATA_NDNSF_EP_ROLE");
       const auto* peerComputes = std::getenv("STRATA_NDNSF_EP_PEER_COMPUTES");
       const auto* noAdmission = std::getenv("STRATA_NDNSF_EP_NO_ADMISSION");
+      const auto* strict = std::getenv("STRATA_NDNSF_EP_TRUE_EP");
+      relay.strict = strict && std::string_view(strict) == "1";
       relay.requested = main || worker || layer;
       relay.block = block != nullptr && block[0] == '1';
       relay.mainFd = readNumber(main);
@@ -67,6 +70,9 @@ struct NdnsfEpRelay
 
   bool valid() const
   {
+    if (strict && (!block || partitionCount != 2 || partitionIndex != int(remoteRole) ||
+                   peerComputes == remoteRole || std::getenv("STRATA_NDNSF_EP_NO_HELPER")))
+      return false;
     return (layer >= 0 || layer == -1) && mainFd != remoteFd && socketOk(mainFd) && socketOk(remoteFd);
   }
 
@@ -96,6 +102,7 @@ struct NdnsfEpRelay
     return true;
   }
 
+  bool strict = false;
   bool requested = false;
   bool block = false;
   int mainFd = -1, remoteFd = -1, layer = -1;

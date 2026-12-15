@@ -20,7 +20,6 @@
 #include <memory>
 #include <mutex>
 #include <thread>
-#include <unordered_map>
 
 namespace strata::core {
 namespace {
@@ -72,7 +71,9 @@ bool check(cudaError_t result, const char* what, std::string& err, int device) {
     return false;
 }
 
-struct RelayWorkerState {
+} // namespace
+
+struct RemoteExperts::RelayWorkerState {
     std::mutex mu;
     std::condition_variable cv;
     std::thread thread;
@@ -87,6 +88,16 @@ struct RelayWorkerState {
     std::array<int64_t, NdnsfEpRelay::MAX_BLOCK_EXPERTS> req_ids{};
     std::array<int64_t, NdnsfEpRelay::MAX_BLOCK_EXPERTS> group_ids{};
     std::size_t req_count = 0;
+    struct Coverage {
+        uint64_t blocks = 0;
+        uint64_t hot = 0;
+        uint64_t cold = 0;
+        uint64_t mixed = 0;
+        uint64_t cpu = 0;
+        uint64_t slots = 0;
+        uint64_t peer = 0;
+    };
+    std::vector<Coverage> coverage;
     std::vector<float> x_snapshot;
     NdnsfEpRelay::Contributions admitted{};
     bool block_result = false;
@@ -95,16 +106,7 @@ struct RelayWorkerState {
     std::string err;
 };
 
-std::mutex g_relay_workers_mu;
-std::unordered_map<const RemoteExperts*, std::unique_ptr<RelayWorkerState>> g_relay_workers;
-
-RelayWorkerState* find_relay_worker(const RemoteExperts* owner) {
-    std::lock_guard<std::mutex> lock(g_relay_workers_mu);
-    const auto it = g_relay_workers.find(owner);
-    return it != g_relay_workers.end() ? it->second.get() : nullptr;
-}
-} // namespace
-
+RemoteExperts::RemoteExperts() = default;
 RemoteExperts::~RemoteExperts() { close(); }
 
 bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
@@ -137,25 +139,35 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
 }
 
 void RemoteExperts::close() {
-    {
-        std::unique_ptr<RelayWorkerState> worker;
+    if (worker_) {
         {
-            std::lock_guard<std::mutex> lock(g_relay_workers_mu);
-            const auto it = g_relay_workers.find(this);
-            if (it != g_relay_workers.end()) {
-                worker = std::move(it->second);
-                g_relay_workers.erase(it);
+            std::lock_guard<std::mutex> lock(worker_->mu);
+            worker_->stop = true;
+        }
+        const auto& relay = NdnsfEpRelay::settings();
+        ::shutdown(relay.mainFd, SHUT_RDWR);
+        ::shutdown(relay.remoteFd, SHUT_RDWR);
+        worker_->cv.notify_all();
+        if (worker_->thread.joinable()) worker_->thread.join();
+        if (relay.remoteRole) {
+            for (size_t l = 0; l < worker_->coverage.size(); ++l) {
+                const auto& c = worker_->coverage[l];
+                std::fprintf(stderr, "NDNSF_EP_COVERAGE layer=%zu blocks=%llu hot=%llu cold=%llu mixed=%llu cpu=%llu\n",
+                             l, (unsigned long long)c.blocks, (unsigned long long)c.hot,
+                             (unsigned long long)c.cold, (unsigned long long)c.mixed,
+                             (unsigned long long)c.cpu);
+            }
+        } else if (relay.strict) {
+            for (size_t l = 0; l < worker_->coverage.size(); ++l) {
+                const auto& c = worker_->coverage[l];
+                std::fprintf(stderr, "NDNSF_EP_ROUTING layer=%zu blocks=%llu slots=%llu peer=%llu\n",
+                             l, (unsigned long long)c.blocks, (unsigned long long)c.slots,
+                             (unsigned long long)c.peer);
             }
         }
-        if (worker) {
-            {
-                std::lock_guard<std::mutex> lock(worker->mu);
-                worker->stop = true;
-            }
-            worker->cv.notify_all();
-            if (worker->thread.joinable()) worker->thread.join();
-        }
+        worker_.reset();
     }
+    source_ = nullptr;
     if (device_ < 0) return;
     DeviceScope scope(device_);
     if (scope.ok) {
@@ -196,6 +208,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                          const ExpertCache& primary, ExpertSource& source,
                          std::vector<uint8_t>& claimed, std::string& err, bool auto_size) {
     close();
+    source_ = &source;
     int count = 0;
     if (!check(cudaGetDeviceCount(&count), "cudaGetDeviceCount", err, device)) return false;
     if (device < 0 || device >= count || slots <= 0 || ranked.empty() ||
@@ -362,6 +375,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     if (NdnsfEpRelay::settings().requested) {
         auto worker = std::make_unique<RelayWorkerState>();
         RelayWorkerState* const w = worker.get();
+        w->coverage.resize(static_cast<size_t>(layers));
         w->thread = std::thread([this, w]() {
             const auto& relay = NdnsfEpRelay::settings();
             const auto& lay = strata::kernels::cpu::expert_layout();
@@ -381,10 +395,24 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                     if (!NdnsfEpRelay::readBlock(relay.mainFd, incoming, 0, true)) {
                         return;   // the main role closed the channel
                     }
-                    layer = relay.layer;
-                    if (relay.layer < 0 && incoming.experts > 0)
-                        layer = static_cast<int64_t>(
-                            static_cast<std::uint64_t>(incoming.ids[0]) >> 32);
+                    layer = static_cast<int64_t>(static_cast<std::uint64_t>(incoming.ids[0]) >> 32);
+                    bool valid = (relay.layer < 0 || layer == relay.layer) &&
+                        static_cast<size_t>(layer) < layers_present_.size() && H == NdnsfEpRelay::WIDTH &&
+                        incoming.rows <= strata::kernels::kWindowMaxT &&
+                        incoming.experts <= strata::core::kCompiledGeometry.n_expert_used &&
+                        incoming.rows * incoming.experts <= CAP;
+                    for (size_t i = 0; i < incoming.experts && valid; ++i) {
+                        const auto id = static_cast<uint64_t>(incoming.ids[i]);
+                        const auto expert = static_cast<int64_t>(id & 0xffffffffULL);
+                        valid = (id >> 32) == static_cast<uint64_t>(layer) && expert < n_expert_ &&
+                            relay.owns(expert) && std::find(incoming.ids.begin(), incoming.ids.begin() + i,
+                                                           incoming.ids[i]) == incoming.ids.begin() + i;
+                    }
+                    if (!valid) {
+                        std::fprintf(stderr, "NDNSF EP: invalid layer, partition or expert block\n");
+                        ::shutdown(relay.remoteFd, SHUT_RDWR);
+                        return;
+                    }
                     n_tok = static_cast<int64_t>(incoming.rows);
                     n = n_tok * static_cast<int64_t>(incoming.experts);
                     reduce = false;
@@ -418,28 +446,32 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                 NdnsfEpRelay::Activation activation{};
                 NdnsfEpRelay::Activation admitted_in{};
                 NdnsfEpRelay::BlockFrame admitted_block_in{};
-                bool block_delivered = false;
+                size_t coldRows = 0;
+                std::vector<size_t> cpu;
                 if (relay.remoteRole) {
-                    // Peer role: build the grouped-compute metadata from the
-                    // dispatch expert set and its local helper cache.
+                    // An arena alias keeps cold weights in the owner's mapped RAM.
+                    // The same native kernel reads hot slots and mapped weights.
+                    // Only unmapped sources need the CPU arithmetic path.
                     group_id_.clear(); ptr_.clear(); start_.clear(); dst_.clear(); tok_.clear();
                     for (std::size_t e = 0; e < incomingExperts; ++e) {
                         const int32_t expert = static_cast<int32_t>(req_ids[e]);
                         const int32_t slot = cache_.slot_of(layer, expert);
-                        if (slot < 0) {
-                            local_err = "NDNSF EP: peer expert missing from its cache";
-                            ok = false;
-                            break;
+                        const auto* weights = slot >= 0 ? cache_.device_slot(slot)
+                                                        : source_->device_alias(layer, expert);
+                        if (slot < 0) coldRows += n_tok;
+                        if (!weights) {
+                            cpu.push_back(e);
+                            continue;
                         }
                         group_id_.push_back(expert);
-                        ptr_.push_back(reinterpret_cast<unsigned long long>(cache_.device_slot(slot)));
+                        ptr_.push_back(reinterpret_cast<unsigned long long>(weights));
                         start_.push_back(static_cast<int32_t>(dst_.size()));
                         for (int64_t row = 0; row < n_tok; ++row) {
-                            dst_.push_back(static_cast<int32_t>(dst_.size()));
+                            dst_.push_back(static_cast<int32_t>(e * n_tok + row));
                             tok_.push_back(static_cast<int32_t>(row));
                         }
                     }
-                    if (ok) {
+                    if (!group_id_.empty()) {
                         start_.push_back(static_cast<int32_t>(dst_.size()));
                         groups_ = static_cast<int32_t>(group_id_.size());
                         auto* meta = static_cast<RemoteMeta*>(h_meta_);
@@ -465,9 +497,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                             ok = false;
                         }
                     }
-                    admitted_in.ids = req_ids;
-                    std::memcpy(admitted_in.values.data(), w->x_snapshot.data(),
-                                sizeof(admitted_in.values));
+
                 } else if (relay.block) {
                     NdnsfEpRelay::BlockFrame request;
                     request.experts = req_count;
@@ -486,23 +516,9 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                                       request.values.size() * sizeof(float)) != 0))) {
                         local_err = "NDNSF EP: block activation delivery failed";
                         ok = false;
-                    } else if (relay.noAdmission) {
-                        block_delivered = true;
-                        admitted_in.ids = request.ids;
-                        std::memcpy(admitted_in.values.data(), request.values.data(),
-                                    sizeof(admitted_in.values));
-                        activation.ids = request.ids;
-                    } else {
-                        block_delivered = true;
-                        std::memcpy(admitted_in.values.data(), admitted_block_in.values.data(),
-                                    sizeof(admitted_in.values));
-                        admitted_in.ids = admitted_block_in.ids;
-                        activation.ids = admitted_block_in.ids;
-                        std::memcpy(activation.values.data(), admitted_block_in.values.data(),
-                                    sizeof(activation.values));
                     }
                 } else {
-                    activation.ids = req_ids;
+                    std::copy_n(req_ids.begin(), activation.ids.size(), activation.ids.begin());
                     std::memcpy(activation.values.data(), w->x_snapshot.data(), sizeof(activation.values));
                     if (!NdnsfEpRelay::writeAll(relay.mainFd, &activation, sizeof(activation)) ||
                         !NdnsfEpRelay::readAll(relay.remoteFd, &admitted_in, sizeof(admitted_in)) ||
@@ -512,7 +528,6 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                         ok = false;
                     }
                 }
-                (void) block_delivered;
                 if (ok && relay.peerComputes) {
                     // The peer role computes these experts; wait for its frame.
                     NdnsfEpRelay::BlockFrame peer;
@@ -528,148 +543,162 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                         local_err = "NDNSF EP: peer contribution frame invalid";
                         ok = false;
                     } else {
-                        admitted_out.ids = peer.ids;
                         w->block_result = true;
                         w->block_rows = peer.rows;
                         w->block_values = peer.values;
                     }
                 } else if (ok) {
-                    std::memcpy(h_x_, admitted_in.values.data(), sizeof(admitted_in.values));
-                    DeviceScope scope(device_);
-                    if (!scope.ok) {
-                        local_err = scope.error(device_);
-                        ok = false;
-                    }
-                    else {
-                        const cudaStream_t s = stream_;
-                        const bool staged =
-                            (zero_copy_ || check(cudaMemcpyAsync(d_x_, h_x_, (size_t) n_tok * H * sizeof(float), cudaMemcpyHostToDevice, s), "copy input", local_err, device_)) &&
-                            check(cudaMemcpyAsync(d_meta_, h_meta_, sizeof(RemoteMeta) + (reduce ? remote_opt_->metadata_bytes() : 0),
-                                                  cudaMemcpyHostToDevice, s), "copy group metadata", local_err, device_);
-                        if (!staged) {
+                    std::memcpy(h_x_, w->x_snapshot.data(), w->x_snapshot.size() * sizeof(float));
+                    const bool run_gpu = !relay.remoteRole || !group_id_.empty();
+                    const size_t output_rows = reduce ? n_tok : relay.remoteRole ? n : dst_.size();
+                    const size_t compact_bytes = output_rows * H * sizeof(float);
+                    if (run_gpu) {
+                        DeviceScope scope(device_);
+                        if (!scope.ok) {
+                            local_err = scope.error(device_);
                             ok = false;
                         }
                         else {
-                            if (lay.native) {
-                                const auto& fmt = lay.fmt[(size_t) layer];
-                                const float* xe = zero_copy_ ? z_x_ : d_x_;
-                                if (fmt.had_gu) {
-                                    strata::kernels::hadamard_rows(xe, d_xr_, n_tok, H, fmt.had_block, d_sx_, s);
-                                    xe = d_xr_;
-                                    strata::kernels::quantize_q8_1_rows(xe, n_tok, H, d_q8_, s);
-                                } else {
-                                    strata::kernels::native_quantize_q8_1(xe, d_q8_, (int) H, (int) n_tok, s);
-                                }
-                                if (const char* const q8Dir = std::getenv("NDNSF_MOE_DUMP_HELPER_Q8")) {
-                                    static int helperQ8Seq = 0;
-                                    const int seq = helperQ8Seq++;
-                                    const size_t q8Bytes = (size_t) n_tok * (size_t) (H / 32) * 36;
-                                    std::vector<uint8_t> q8Host(q8Bytes);
-                                    if (cudaMemcpy(q8Host.data(), d_q8_, q8Bytes, cudaMemcpyDeviceToHost) == cudaSuccess) {
-                                        const std::string q8Path = std::string(q8Dir) + "/helperq8_l" +
-                                            std::to_string(layer) + "_" + std::to_string(seq) + ".bin";
-                                        if (FILE* const qf = std::fopen(q8Path.c_str(), "wb")) {
-                                            std::fwrite(q8Host.data(), 1, q8Host.size(), qf);
-                                            std::fclose(qf);
-                                        }
-                                    }
-                                }
-                                auto L = strata::kernels::native_expert_layout(fmt.gu_type, fmt.d_type, fmt.n_embd, fmt.n_ff);
-                                if (fmt.had_d) { L.had_block = fmt.had_block; L.d_signs = d_sh_; }
-                                const int64_t kernel_cap = relay.remoteRole
-                                    ? n_tok * strata::core::kCompiledGeometry.n_expert_used : n;
-                                strata::kernels::native_expert_grouped(L, d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
-                                                                       kernel_cap, kernel_cap, d_q8_, d_scratch_, zero_copy_ && !reduce ? z_out_ : d_out_, s, 4);
-                            } else {
-                                strata::kernels::quantize_q8_0_scaled(zero_copy_ ? z_x_ : d_x_, d_q8_, d_scales_, n_tok * H, s);
-                                const int64_t kernel_cap = relay.remoteRole
-                                    ? n_tok * strata::core::kCompiledGeometry.n_expert_used : n;
-                                strata::kernels::moe_grouped_s2_window(d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
-                                                                       kernel_cap, kernel_cap, d_q8_, d_scales_, d_scratch_, zero_copy_ && !reduce ? z_out_ : d_out_, s,
-                                                                       (int) n_tok);
-                            }
-                            const uint64_t compact_bytes = (uint64_t) (reduce ? n_tok : dst_.size()) * H * sizeof(float);
-                            if (reduce) {
-                                if (!remote_opt_->reduce(*this, (RemoteMeta*) d_meta_ + 1, local_err)) ok = false;
-                            } else if (!zero_copy_ && !check(cudaMemcpyAsync(h_out_, d_out_, (size_t) compact_bytes, cudaMemcpyDeviceToHost, s),
-                                       "copy results", local_err, device_)) {
+                            const cudaStream_t s = stream_;
+                            const bool staged =
+                                (zero_copy_ || check(cudaMemcpyAsync(d_x_, h_x_, (size_t) n_tok * H * sizeof(float), cudaMemcpyHostToDevice, s), "copy input", local_err, device_)) &&
+                                check(cudaMemcpyAsync(d_meta_, h_meta_, sizeof(RemoteMeta) + (reduce ? remote_opt_->metadata_bytes() : 0),
+                                                      cudaMemcpyHostToDevice, s), "copy group metadata", local_err, device_);
+                            if (!staged) {
                                 ok = false;
                             }
-                            if (ok) {
-                                if (!check(cudaStreamSynchronize(s), "finish", local_err, device_)) {
-                                    ok = false;
-                                }
-                                else {
-                                    ++launched_layers_;
-                                    returned_bytes_ += compact_bytes;
-                                    full_row_bytes_ += (uint64_t) n * H * sizeof(float);
-                                    if (!reduce) {
-                                        NdnsfEpRelay::Contributions computed{};
-                                        computed.ids = group_ids;
-                                        std::memcpy(computed.values.data(), h_out_, sizeof(computed.values));
-                                        if (relay.remoteRole) {
-                                            // Peer role: publish the computed
-                                            // contributions and move on; the main
-                                            // role does not echo them back.
-                                            NdnsfEpRelay::BlockFrame result;
-                                            result.experts = req_count;
-                                            result.rows = static_cast<std::size_t>(n_tok);
-                                            result.ids = frame_ids;
-                                            result.values.assign(
-                                                h_out_, h_out_ + req_count *
-                                                    static_cast<std::size_t>(n_tok) *
-                                                    NdnsfEpRelay::WIDTH);
-                                            if (!NdnsfEpRelay::writeBlock(relay.remoteFd, result)) {
-                                                local_err = "NDNSF EP: peer contribution delivery failed";
-                                                ok = false;
-                                            } else {
-                                                admitted_out.ids = group_ids;
-                                                w->block_result = true;
-                                                w->block_rows = result.rows;
-                                                w->block_values = result.values;
+                            else {
+                                if (lay.native) {
+                                    const auto& fmt = lay.fmt[(size_t) layer];
+                                    const float* xe = zero_copy_ ? z_x_ : d_x_;
+                                    if (fmt.had_gu) {
+                                        strata::kernels::hadamard_rows(xe, d_xr_, n_tok, H, fmt.had_block, d_sx_, s);
+                                        xe = d_xr_;
+                                        strata::kernels::quantize_q8_1_rows(xe, n_tok, H, d_q8_, s);
+                                    } else {
+                                        strata::kernels::native_quantize_q8_1(xe, d_q8_, (int) H, (int) n_tok, s);
+                                    }
+                                    if (const char* const q8Dir = std::getenv("NDNSF_MOE_DUMP_HELPER_Q8")) {
+                                        static int helperQ8Seq = 0;
+                                        const int seq = helperQ8Seq++;
+                                        const size_t q8Bytes = (size_t) n_tok * (size_t) (H / 32) * 36;
+                                        std::vector<uint8_t> q8Host(q8Bytes);
+                                        if (cudaMemcpy(q8Host.data(), d_q8_, q8Bytes, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                                            const std::string q8Path = std::string(q8Dir) + "/helperq8_l" +
+                                                std::to_string(layer) + "_" + std::to_string(seq) + ".bin";
+                                            if (FILE* const qf = std::fopen(q8Path.c_str(), "wb")) {
+                                                std::fwrite(q8Host.data(), 1, q8Host.size(), qf);
+                                                std::fclose(qf);
                                             }
-                                        } else if (relay.block) {
-                                            NdnsfEpRelay::BlockFrame result;
-                                            result.experts = req_count;
-                                            result.rows = static_cast<std::size_t>(n_tok);
-                                            result.ids = group_ids;
-                                            result.values.assign(
-                                                h_out_, h_out_ + req_count *
-                                                    static_cast<std::size_t>(n_tok) *
-                                                    NdnsfEpRelay::WIDTH);
-                                            NdnsfEpRelay::BlockFrame admitted_block_out{};
-                                            if (!NdnsfEpRelay::writeBlock(relay.remoteFd, result) ||
-                                                !NdnsfEpRelay::readBlock(relay.mainFd, admitted_block_out,
-                                                                         result.values.size()) ||
-                                                admitted_block_out.experts != result.experts ||
-                                                admitted_block_out.rows != result.rows ||
-                                                admitted_block_out.ids != result.ids ||
-                                                std::memcmp(admitted_block_out.values.data(),
-                                                            result.values.data(),
-                                                            result.values.size() * sizeof(float)) != 0) {
-                                                local_err = "NDNSF EP: block contribution delivery failed";
-                                                ok = false;
-                                            } else {
-                                                admitted_out.ids = admitted_block_out.ids;
-                                                std::memcpy(admitted_out.values.data(),
-                                                            admitted_block_out.values.data(),
-                                                            sizeof(admitted_out.values));
-                                                w->block_result = true;
-                                                w->block_rows = admitted_block_out.rows;
-                                                w->block_values = admitted_block_out.values;
-                                            }
-                                        } else if (!NdnsfEpRelay::writeAll(relay.remoteFd, &computed, sizeof(computed)) ||
-                                            !NdnsfEpRelay::readAll(relay.mainFd, &admitted_out, sizeof(admitted_out)) ||
-                                            admitted_out.ids != computed.ids ||
-                                            std::memcmp(admitted_out.values.data(), computed.values.data(), sizeof(admitted_out.values)) != 0) {
-                                            local_err = "NDNSF EP: contribution delivery failed";
-                                            ok = false;
                                         }
                                     }
+                                    auto L = strata::kernels::native_expert_layout(fmt.gu_type, fmt.d_type, fmt.n_embd, fmt.n_ff);
+                                    if (fmt.had_d) { L.had_block = fmt.had_block; L.d_signs = d_sh_; }
+                                    const int64_t kernel_cap = relay.remoteRole
+                                        ? n_tok * strata::core::kCompiledGeometry.n_expert_used : n;
+                                    strata::kernels::native_expert_grouped(L, d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
+                                                                           kernel_cap, kernel_cap, d_q8_, d_scratch_, zero_copy_ && !reduce ? z_out_ : d_out_, s, 4);
+                                } else {
+                                    strata::kernels::quantize_q8_0_scaled(zero_copy_ ? z_x_ : d_x_, d_q8_, d_scales_, n_tok * H, s);
+                                    const int64_t kernel_cap = relay.remoteRole
+                                        ? n_tok * strata::core::kCompiledGeometry.n_expert_used : n;
+                                    strata::kernels::moe_grouped_s2_window(d_ptr_, d_start_, d_count_, d_dst_, d_tok_,
+                                                                           kernel_cap, kernel_cap, d_q8_, d_scales_, d_scratch_, zero_copy_ && !reduce ? z_out_ : d_out_, s,
+                                                                           (int) n_tok);
                                 }
+                                if (reduce) {
+                                    if (!remote_opt_->reduce(*this, (RemoteMeta*) d_meta_ + 1, local_err)) ok = false;
+                                } else if (!zero_copy_ && !check(cudaMemcpyAsync(h_out_, d_out_, (size_t) compact_bytes, cudaMemcpyDeviceToHost, s),
+                                           "copy results", local_err, device_)) {
+                                    ok = false;
+                                }
+                                if (ok && !check(cudaStreamSynchronize(s), "finish", local_err, device_))
+                                    ok = false;
                             }
                         }
                     }
+                    // GPU writes its routed positions first. Fill only unmapped positions on CPU.
+                    if (ok && !cpu.empty() && !lay.native) {
+                        local_err = "NDNSF EP: cold tier requires native experts";
+                        ok = false;
+                    }
+                    if (ok && !cpu.empty()) {
+                        const auto& nf = lay.fmt[static_cast<size_t>(layer)];
+                        std::vector<std::uint8_t> act(strata::kernels::cpu::kNativeActBytes);
+                        std::vector<std::uint8_t> hq(strata::kernels::cpu::kNativeHBytes);
+                        std::vector<float> ff(FF), out(H);
+                        for (const size_t e : cpu) {
+                            if (!ok) break;
+                            const std::uint8_t* blob = source_ ? source_->blob(layer, req_ids[e]) : nullptr;
+                            if (!blob) { local_err = "NDNSF EP: cold expert source missing"; ok = false; break; }
+                            for (int64_t row = 0; row < n_tok && ok; ++row) {
+                                strata::kernels::cpu::native_quant_act(nf, h_x_ + row * H, act.data());
+                                const void* ap = act.data(); float* fp = ff.data();
+                                strata::kernels::cpu::native_gu_rows(nf, blob, &ap, 1, &fp, 0, (int) FF);
+                                strata::kernels::cpu::native_quant_h(nf, ff.data(), hq.data());
+                                const void* hp = hq.data(); float* op = out.data();
+                                strata::kernels::cpu::native_down_rows(nf, blob, &hp, 1, &op, 0, (int) H);
+                                std::memcpy(h_out_ + (e * (std::size_t) n_tok + (std::size_t) row) * H,
+                                            out.data(), (std::size_t) H * sizeof(float));
+                            }
+                        }
+                    }
+                    if (ok) {
+                        ++launched_layers_;
+                        returned_bytes_ += compact_bytes;
+                        full_row_bytes_ += (uint64_t) n * H * sizeof(float);
+                        if (!reduce && relay.block) {
+                            NdnsfEpRelay::BlockFrame result;
+                            result.experts = req_count;
+                            result.rows = static_cast<std::size_t>(n_tok);
+                            result.ids = relay.remoteRole ? frame_ids : group_ids;
+                            result.values.assign(
+                                h_out_, h_out_ + req_count *
+                                    static_cast<std::size_t>(n_tok) *
+                                    NdnsfEpRelay::WIDTH);
+                            if (!NdnsfEpRelay::writeBlock(relay.remoteFd, result)) {
+                                local_err = "NDNSF EP: contribution delivery failed";
+                                ok = false;
+                            } else if (!relay.remoteRole) {
+                                NdnsfEpRelay::BlockFrame response;
+                                if (!NdnsfEpRelay::readBlock(relay.mainFd, response, result.values.size()) ||
+                                    response.experts != result.experts || response.rows != result.rows ||
+                                    response.ids != result.ids || response.values != result.values) {
+                                    local_err = "NDNSF EP: contribution mismatch";
+                                    ok = false;
+                                } else {
+                                    w->block_result = true;
+                                    w->block_rows = response.rows;
+                                    w->block_values = std::move(response.values);
+                                }
+                            }
+                        } else if (!reduce) {
+                            NdnsfEpRelay::Contributions computed{};
+                            std::copy_n(group_ids.begin(), computed.ids.size(), computed.ids.begin());
+                            std::memcpy(computed.values.data(), h_out_, compact_bytes);
+                            if (!NdnsfEpRelay::writeAll(relay.remoteFd, &computed, sizeof(computed)) ||
+                                !NdnsfEpRelay::readAll(relay.mainFd, &admitted_out, sizeof(admitted_out)) ||
+                                admitted_out.ids != computed.ids ||
+                                std::memcmp(admitted_out.values.data(), computed.values.data(), compact_bytes) != 0) {
+                                local_err = "NDNSF EP: contribution delivery failed";
+                                ok = false;
+                            }
+                        }
+                    }
+                }
+                if (relay.remoteRole) {
+                    if (!ok) {
+                        std::fprintf(stderr, "%s\n", local_err.c_str());
+                        ::shutdown(relay.remoteFd, SHUT_RDWR);
+                        return;
+                    }
+                    auto& c = w->coverage[static_cast<size_t>(layer)];
+                    ++c.blocks;
+                    c.hot += n - coldRows;
+                    c.cold += coldRows;
+                    c.cpu += cpu.size() * n_tok;
+                    if (coldRows > 0 && coldRows < static_cast<size_t>(n)) ++c.mixed;
+                    continue;
                 }
                 {
                     std::lock_guard<std::mutex> lock(w->mu);
@@ -683,8 +712,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                 w->cv.notify_one();
             }
         });
-        std::lock_guard<std::mutex> lock(g_relay_workers_mu);
-        g_relay_workers[this] = std::move(worker);
+        worker_ = std::move(worker);
     }
     return true;
 }
@@ -711,14 +739,15 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
         err = "CUDA" + std::to_string(device_) + " experts: invalid layer, routing width or window size";
         return false;
     }
+    if (NdnsfEpRelay::settings().remoteRole) {
+        err = "NDNSF EP: expert-only role cannot plan local generation";
+        return false;
+    }
     if (std::getenv("STRATA_NDNSF_EP_NO_HELPER")) return true;
     std::fill(owned_.begin(), owned_.begin() + n, 0);
     group_id_.clear(); ptr_.clear(); start_.clear(); dst_.clear(); tok_.clear(); original_row_.clear();
     const auto& relay = NdnsfEpRelay::settings();
-    const bool peerComputesRole = relay.requested && relay.peerComputes &&
-                                  relay.partitionCount > 1 && !relay.remoteRole;
-    const bool trueEpDispatcher = std::getenv("STRATA_NDNSF_EP_TRUE_EP") != nullptr &&
-                                  relay.partitionCount > 1 && !relay.remoteRole;
+    const bool trueEpDispatcher = relay.requested && relay.strict && !relay.remoteRole;
     if ((!trueEpDispatcher && !layers_present_[(size_t) layer]) ||
         (relay.requested && ((relay.layer >= 0 && layer != relay.layer) ||
                              (!relay.block && n_tok != 1)))) return true;
@@ -734,14 +763,9 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
             if ((kind && kind[i] != -1) || e < 0 || e >= n_expert_) continue;
             const bool resident = primary_res &&
                 primary_res[(size_t) layer * (size_t) n_expert_ + (size_t) e] >= 0;
-            // Same predicate as the verified single-row path.  The two-role
-            // dispatcher picks peer-owned experts that are not in its primary
-            // cache; its helper cache holds the peer's layer set instead.
-            // A partitioned helper holds the role's own set; the primary
-            // residency predicate describes the dispatcher's other half.
+            // In strict mode residency never changes ownership.
             if (relay.partitionCount <= 1 && resident != relay.requested) continue;
-            const bool trueEpDispatcher = std::getenv("STRATA_NDNSF_EP_TRUE_EP") != nullptr && relay.partitionCount > 1 && !relay.remoteRole;
-            if (!trueEpDispatcher && cache_.slot_of(layer, e) < 0) continue;
+            if (trueEpDispatcher ? relay.owns(e) : cache_.slot_of(layer, e) < 0) continue;
             bool seen = false;
             for (std::size_t c = 0; c < chosenCount; ++c) if (chosen[c] == e) seen = true;
             if (seen) continue;
@@ -754,6 +778,24 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
                          chosenCount, (int) chosen[0], (int) chosen[1],
                          chosenCount > 0 && primary_res ? (int) primary_res[(size_t) layer * (size_t) n_expert_ + (size_t) chosen[0]] : -99,
                          chosenCount > 1 && primary_res ? (int) primary_res[(size_t) layer * (size_t) n_expert_ + (size_t) chosen[1]] : -99);
+        if (trueEpDispatcher) {
+            if (!worker_) {
+                err = "NDNSF EP: dispatcher is not running";
+                return false;
+            }
+            auto& coverage = worker_->coverage[static_cast<size_t>(layer)];
+            coverage.slots += n;
+            for (int64_t i = 0; i < n; ++i) {
+                if (ids[i] < 0 || ids[i] >= n_expert_ || H != NdnsfEpRelay::WIDTH ||
+                    (!relay.owns(ids[i]) && std::find(chosen.begin(), chosen.begin() + chosenCount,
+                                                     ids[i]) == chosen.begin() + chosenCount)) {
+                    err = "NDNSF EP: missing or invalid peer-owned expert";
+                    return false;
+                }
+                if (!relay.owns(ids[i])) ++coverage.peer;
+            }
+            if (chosenCount) ++coverage.blocks;
+        }
         if (chosenCount == 0 || H != NdnsfEpRelay::WIDTH) return true;
         for (int64_t i = 0; i < n; ++i) {
             const int32_t e = ids[i];
@@ -850,12 +892,13 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     if (reduce) remote_opt_->prepare(*this, meta + 1);
     groups_ = (int32_t) group_id_.size();
     if (relay.requested) {
-        if (H != NdnsfEpRelay::WIDTH || group_id_.empty() || group_id_.size() > NdnsfEpRelay::MAX_BLOCK_EXPERTS || relay_rows.empty() ||
+        if (H != NdnsfEpRelay::WIDTH || group_id_.empty() || group_id_.size() > (relay.block ? NdnsfEpRelay::MAX_BLOCK_EXPERTS : NdnsfEpRelay::FIXED_EXPERTS) ||
+            relay_rows.empty() || relay_rows.size() * group_id_.size() > CAP ||
             original_row_.size() != relay_dst_.size()) {
             err = "NDNSF EP: unsupported activation geometry";
             return false;
         }
-        RelayWorkerState* const w = find_relay_worker(this);
+        RelayWorkerState* const w = worker_.get();
         if (!w) {
             err = "NDNSF EP: relay worker is not running";
             return false;
@@ -949,7 +992,7 @@ bool RemoteExperts::finish(float* out, std::string& err) {
     if (group_id_.empty()) return true;
     const auto& relay = NdnsfEpRelay::settings();
     if (relay.requested) {
-        RelayWorkerState* const w = find_relay_worker(this);
+        RelayWorkerState* const w = worker_.get();
         if (!w) {
             err = "NDNSF EP: relay worker is not running";
             return false;

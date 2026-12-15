@@ -5315,6 +5315,10 @@ int main(int argc, char** argv) {
     // required. The peer/remote-opt combinations stay out of scope.
     const bool two_role = o.expert_partition_count > 1;
     if (ndnsf_ep.requested && (!ndnsf_ep.valid() || !o.serve ||
+        (ndnsf_ep.strict && (ndnsf_ep.partitionIndex != o.expert_partition_index ||
+                             ndnsf_ep.partitionCount != o.expert_partition_count ||
+                             o.expert_cache_remote[0] <= 0 || o.expert_cache_remote[1] > 0 ||
+                             o.expert_cache_remote[2] > 0)) ||
         (!two_role && multi_gpu) ||
         o.peer_device >= 1 || o.remote_expert_opt ||
         (!two_role && (o.expert_cache_remote[0] <= 0 ||
@@ -11200,7 +11204,7 @@ int main(int argc, char** argv) {
                 for (int32_t expert = 0; expert < g.n_expert; ++expert)
                     ranked.emplace_back(ndnsf_ep.layer, expert);
             }
-            else if (std::getenv("STRATA_NDNSF_EP_TRUE_EP") != nullptr) {
+            else if (ndnsf_ep.strict) {
                 ranked = allProfile;
             }
         }
@@ -11229,7 +11233,7 @@ int main(int argc, char** argv) {
             // Spec 285 two-role EP: the primary cache keeps this role's share;
             // the helper cache on the dispatching role keeps the peer's share so
             // the dispatcher can hand those experts to the expert role.
-            const int wantedPartition = (ndnsf_ep.requested && !ndnsf_ep.remoteRole)
+            const int wantedPartition = (ndnsf_ep.requested && !ndnsf_ep.remoteRole && !ndnsf_ep.strict)
                 ? (o.expert_partition_index + 1) % o.expert_partition_count
                 : o.expert_partition_index;
             std::vector<std::pair<int32_t, int32_t>> share;

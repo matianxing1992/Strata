@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -19,7 +20,7 @@ class RemoteExpertOpt;
 /// dense weights and state; results return through the existing pinned CPU rows.
 class RemoteExperts {
 public:
-    RemoteExperts() = default;
+    RemoteExperts();
     ~RemoteExperts();
     RemoteExperts(const RemoteExperts&) = delete;
     RemoteExperts& operator=(const RemoteExperts&) = delete;
@@ -74,6 +75,9 @@ private:
     uint64_t full_row_bytes_ = 0;
     double ms_begin_ = 0, ms_wait_ = 0;
     ExpertCache cache_;
+    struct RelayWorkerState;
+    std::unique_ptr<RelayWorkerState> worker_;
+    ExpertSource* source_ = nullptr;
     cudaStream_t stream_ = nullptr;
     cudaStream_t read_stream_ = nullptr;   ///< STRATA_PREFILL_HELPER_SOURCE: cache -> host copies
     std::mutex read_mu_;                   ///< one cache reader at a time (the stager is threaded)

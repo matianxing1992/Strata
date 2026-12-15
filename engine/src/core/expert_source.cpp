@@ -5555,6 +5555,17 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // ---- plan v0.3 P6: the GPU's share, decided and published FIRST so the GPU starts while the CPU works.
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
+    const auto& ndnsf_ep = NdnsfEpRelay::settings();
+    const bool strict_dispatch = ndnsf_ep.requested && ndnsf_ep.strict && !ndnsf_ep.remoteRole &&
+        (ndnsf_ep.layer < 0 || d.layers == ndnsf_ep.layer);
+    if (strict_dispatch && (!d.plan || n > kMaxWindowEntries || n > d.plan->cap ||
+                            n_tok != 1 || d.remote_count != 1 || d.plan->device_hits_only ||
+                            k > (int64_t) NdnsfEpRelay::MAX_BLOCK_EXPERTS)) {
+        d.failed = true;
+        d.fail = "NDNSF EP requires an admitted single-token host routing plan";
+        d.fail_layer = d.layers;
+        return;
+    }
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
     if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
         int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
@@ -5563,9 +5574,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // the peer tier's, such an expert is no miss of this plan and never part of the PCIe share, which would read it
         // over the primary's link instead (2x RX 6900 XT, IQ3_S, --remote-expert-opt with the probed share 0.39: ~4
         // helper experts per layer-window moved to PCIe, 59 ms per window against 34 ms)
-        const auto& ndnsf_ep = NdnsfEpRelay::settings();
         int32_t ep_ids[4]{-1, -1, -1, -1};
-        if (ndnsf_ep.requested && n_tok == 1 && d.remote_count == 1 && (ndnsf_ep.layer < 0 || d.layers == ndnsf_ep.layer)) {
+        if (!strict_dispatch && ndnsf_ep.requested && n_tok == 1 && d.remote_count == 1 && (ndnsf_ep.layer < 0 || d.layers == ndnsf_ep.layer)) {
             if (d.plan->device_hits_only) {
                 d.failed = true;
                 d.fail = "NDNSF EP needs host planning to exclude the relocated experts";
@@ -5581,8 +5591,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     // Only relay experts the helper actually holds. Everything else
                     // must stay on the primary plan, including primary GPU/PCIe fallback.
                     if (!ndnsf_ep.owns(expert) && d.remote_count > 0 &&
-                        (std::getenv("STRATA_NDNSF_EP_TRUE_EP") != nullptr ||
-                         d.remote[0]->holds(d.layers, expert)))
+                        d.remote[0]->holds(d.layers, expert))
                         ep_ids[found++] = expert;
                     continue;
                 }
@@ -5599,6 +5608,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         auto helper_holds = [&](int32_t e) {
             if (ndnsf_ep.requested) {
                 if (e < 0) return false;
+                if (strict_dispatch) return !ndnsf_ep.owns(e);
                 for (int q = 0; q < 4; ++q) if (e == ep_ids[q]) return true;
                 return false;
             }
@@ -5610,6 +5620,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             first_of[i] = i;
             for (int64_t j = 0; j < i; ++j)
                 if (ids[j] == ids[i]) { first_of[i] = first_of[j]; break; }
+            if (strict_dispatch && (first_of[i] != i || ids[i] < 0 || ids[i] >= d.n_expert)) {
+                d.failed = true;
+                d.fail = "NDNSF EP: invalid or duplicate expert in routed token";
+                d.fail_layer = d.layers;
+                return;
+            }
             if (first_of[i] == i) {
                 distinct[nd++] = i;
                 const int32_t e = ids[i];
@@ -5625,7 +5641,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         for (int q = 0; q < nd; ++q) skip_d[q] = false;
         // (not taken from #6023: the tail skip with a peer card - it changes the bits of a --peer-device run that sets
         // STRATA_ROUTE_TAIL_SKIP, and the owner's default for the skip is off; the peer-resident test below stays, it is right)
-        if (tail_rank > 0 && d.peer == nullptr && (d.remote_count == 0 || ndnsf_ep.requested)) {
+        if (!strict_dispatch && tail_rank > 0 && d.peer == nullptr && (d.remote_count == 0 || ndnsf_ep.requested)) {
             int minr[kMaxWindowEntries];
             for (int q = 0; q < nd; ++q) minr[q] = 99;
             for (int64_t i = 0; i < n; ++i) {
@@ -5681,7 +5697,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 pick[q] = false;
                 const int32_t e = ids[distinct[q]];   // a tail-skipped miss is not fetched
                 // (an unpinned blob cannot be fetched: under STRATA_PIN_BY_NEED a PCIe layer is pinned in part)
-                if (!skip_d[q] && e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
+                if (!skip_d[q] && e >= 0 && e < d.n_expert && !helper_holds(e) && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
                     d.src->pinned(d.layers, e))
                     mq[nm++] = q;
             }
