@@ -717,8 +717,11 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     const auto& relay = NdnsfEpRelay::settings();
     const bool peerComputesRole = relay.requested && relay.peerComputes &&
                                   relay.partitionCount > 1 && !relay.remoteRole;
-    if (!layers_present_[(size_t) layer] ||
-        (relay.requested && (layer != relay.layer || (!relay.block && n_tok != 1)))) return true;
+    const bool trueEpDispatcher = std::getenv("STRATA_NDNSF_EP_TRUE_EP") != nullptr &&
+                                  relay.partitionCount > 1 && !relay.remoteRole;
+    if ((!trueEpDispatcher && !layers_present_[(size_t) layer]) ||
+        (relay.requested && ((relay.layer >= 0 && layer != relay.layer) ||
+                             (!relay.block && n_tok != 1)))) return true;
     std::size_t selected = 0;
     std::fill(group_of_.begin(), group_of_.begin() + n, -1);
     std::vector<int32_t> relay_rows;
