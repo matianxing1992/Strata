@@ -5564,7 +5564,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // over the primary's link instead (2x RX 6900 XT, IQ3_S, --remote-expert-opt with the probed share 0.39: ~4
         // helper experts per layer-window moved to PCIe, 59 ms per window against 34 ms)
         const auto& ndnsf_ep = NdnsfEpRelay::settings();
-        int32_t ep_ids[4]{-1, -1, -1, -1};
+        int32_t ep_ids[2]{-1, -1};
         if (ndnsf_ep.requested && n_tok == 1 && d.remote_count == 1 && d.layers == ndnsf_ep.layer) {
             if (d.plan->device_hits_only) {
                 d.failed = true;
@@ -5574,7 +5574,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             int found = 0;
             const bool two_role = ndnsf_ep.partitionCount > 1;
-            for (int64_t i = 0; i < k && found < 4; ++i) {
+            for (int64_t i = 0; i < k && found < 2; ++i) {
                 const int32_t expert = ids[i];
                 if (expert < 0 || expert >= d.n_expert) continue;
                 if (two_role) {
@@ -5588,19 +5588,15 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (d.host_res[(size_t) d.layers * d.n_expert + expert] >= 0 &&
                     d.remote[0]->holds(d.layers, expert)) ep_ids[found++] = expert;
             }
-            if (found == 0) { ep_ids[0] = ep_ids[1] = ep_ids[2] = ep_ids[3] = -1; }
-            if (std::getenv("STRATA_NDNSF_EP_NO_HELPER")) ep_ids[0] = ep_ids[1] = ep_ids[2] = ep_ids[3] = -1;
+            if (found != 2) ep_ids[0] = ep_ids[1] = -1;
+            if (std::getenv("STRATA_NDNSF_EP_NO_HELPER")) ep_ids[0] = ep_ids[1] = -1;
             if (ndnsf_ep.requested && std::getenv("STRATA_NDNSF_EP_DIAG"))
                 std::fprintf(stderr, "NDNSF_PLANNER_EP layer=%lld n_tok=%lld ep=%d,%d\n",
                              (long long) d.layers, (long long) n_tok,
                              (int) ep_ids[0], (int) ep_ids[1]);
         }
         auto helper_holds = [&](int32_t e) {
-            if (ndnsf_ep.requested) {
-                if (e < 0) return false;
-                for (int q = 0; q < 4; ++q) if (e == ep_ids[q]) return true;
-                return false;
-            }
+            if (ndnsf_ep.requested) return e >= 0 && (e == ep_ids[0] || e == ep_ids[1]);
             for (int r = 0; r < d.remote_count; ++r)
                 if (d.remote[r]->holds(d.layers, e)) return true;
             return false;
