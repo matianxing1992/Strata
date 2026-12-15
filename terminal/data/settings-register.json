@@ -8642,6 +8642,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DIAG_ALLOW_SERVE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 13497,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "",
+   "note": "Allow diagnostics during a serve session.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DIAG_POOL",
    "backends": [
     "cpu"
@@ -47724,6 +47752,86 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_NDNSF_EP_DIAG",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 12170,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/remote_experts.cpp",
+     "line": 301,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/remote_experts.cpp",
+     "line": 790,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 5603,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 5813,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "",
+   "note": "Trace NDNSF expert partition and routing decisions.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_NDNSF_EP_FORCE_CPU_EXPERT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 5746,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "",
+   "note": "Force a single expert onto the diagnostic CPU path.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_NDNSF_EP_LAYER",
    "backends": [
     "cuda-hip"
@@ -47819,6 +47927,46 @@
    "status": "opt-in",
    "owner": "",
    "note": "Relay cost probe: skip the separate admission round trip.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_NDNSF_EP_NO_HELPER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/remote_experts.cpp",
+     "line": 762,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 5602,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/include/strata/core/ndnsf-ep-relay.hpp",
+     "line": 77,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "",
+   "note": "Disable the relay helper for local diagnostics. Incompatible with strict EP.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47951,6 +48099,34 @@
    "status": "opt-in",
    "owner": "",
    "note": "Two-role EP: \"remote\" serves relayed blocks from this role's cache.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_NDNSF_EP_TRUE_EP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ndnsf-ep-relay.hpp",
+     "line": 50,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Require the NDNSF role, partition and dispatch channels to agree.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -72279,6 +72455,34 @@
    "status": "research",
    "owner": "kernels/cuda",
    "note": "[reviewed] Tile 2 measured slower (3.00 vs 2.82 ms); tile selector, no ship verdict on the switch. [src/kernels/cuda/qsa_select.cu:2299]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SINGLE_GROUP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1825,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "",
+   "note": "Force one verify group in diagnostic runs.",
    "retire_after": "",
    "retired_in": ""
   },

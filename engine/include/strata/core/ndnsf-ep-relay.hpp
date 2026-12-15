@@ -14,6 +14,9 @@
 
 namespace strata::core {
 
+class ExpertCache;
+class ExpertSource;
+
 struct NdnsfEpRelay
 {
   static constexpr std::size_t WIDTH = 2048;
@@ -46,7 +49,7 @@ struct NdnsfEpRelay
       const auto* noAdmission = std::getenv("STRATA_NDNSF_EP_NO_ADMISSION");
       const auto* strict = std::getenv("STRATA_NDNSF_EP_TRUE_EP");
       relay.strict = strict && std::string_view(strict) == "1";
-      relay.requested = main || worker || layer;
+      relay.requested = relay.strict || main || worker || layer;
       relay.block = block != nullptr && block[0] == '1';
       relay.mainFd = readNumber(main);
       relay.remoteFd = readNumber(worker);
@@ -70,7 +73,9 @@ struct NdnsfEpRelay
 
   bool valid() const
   {
-    if (strict && (!block || partitionCount != 2 || partitionIndex != int(remoteRole) ||
+    if (strict && (!block || partitionCount < 2 || partitionCount > 256 ||
+                   partitionIndex < 0 || partitionIndex >= partitionCount ||
+                   (partitionIndex != 0) != remoteRole ||
                    peerComputes == remoteRole || std::getenv("STRATA_NDNSF_EP_NO_HELPER")))
       return false;
     return (layer >= 0 || layer == -1) && mainFd != remoteFd && socketOk(mainFd) && socketOk(remoteFd);
@@ -111,7 +116,7 @@ struct NdnsfEpRelay
   bool peerComputes = false;  ///< the peer computes; this role waits for its contributions
   bool noAdmission = false;   ///< skip the separate admission round trip (engine-side cost probe)
 
-  /** True when this role owns the expert (two-role partition). */
+  /** True when this role owns the expert in the selected striped partition. */
   bool owns(int64_t expert) const
   {
     return partitionCount <= 1 || (expert % partitionCount) == partitionIndex;
@@ -121,18 +126,27 @@ struct NdnsfEpRelay
    * Block framing, byte-compatible with the host relay: a 16-byte little-endian
    * header (expert count, row count) followed by the expert ids and the values.
    * A dispatch carries rowCount * WIDTH activations; a return carries
-   * expertCount * rowCount * WIDTH contributions laid out [expert][row].
+   * expertCount * rowCount * WIDTH contributions laid out [expert][row]
+   * for dense blocks, or one WIDTH vector per sparse prompt route.
    */
   static constexpr std::size_t MAX_BLOCK_ROWS = 32;
   static constexpr std::size_t HEADER_BYTES = 16;
+
+  // Sparse prompt routes use bit 62, a layer, the block start, a compact
+  // activation row and the original expert ID. The dense decode IDs stay unchanged.
+  static constexpr std::int64_t PROMPT = 1LL << 62;
+  static constexpr std::size_t MAX_ROUTES = MAX_BLOCK_ROWS * MAX_BLOCK_EXPERTS;
 
   struct BlockFrame
   {
     std::size_t experts = 0;
     std::size_t rows = 0;
-    std::array<std::int64_t, MAX_BLOCK_EXPERTS> ids{};
+    std::array<std::int64_t, MAX_ROUTES> ids{};
     std::vector<float> values;
   };
+
+  using PromptHandler = bool (*)(const ExpertCache&, const ExpertSource&, const BlockFrame&,
+                                 BlockFrame&, void*, std::string&);
 
   static bool writeBlock(int fd, const BlockFrame& frame)
   {
@@ -142,9 +156,9 @@ struct NdnsfEpRelay
     for (std::size_t field = 0; field < 2; ++field)
       for (std::size_t index = 0; index < 8; ++index)
         header[field * 8 + index] = static_cast<std::uint8_t>(counts[field] >> (8 * index));
-    if (!writeAll(fd, header.data(), header.size())) return false;
-    if (frame.experts == 0 || frame.experts > MAX_BLOCK_EXPERTS) return false;
+    if (frame.experts == 0 || frame.experts > MAX_ROUTES) return false;
     if (frame.rows == 0 || frame.rows > MAX_BLOCK_ROWS) return false;
+    if (!writeAll(fd, header.data(), header.size())) return false;
     std::vector<std::uint8_t> bytes(frame.experts * 8 + frame.values.size() * 4);
     std::size_t offset = 0;
     for (std::size_t expert = 0; expert < frame.experts; ++expert) {
@@ -174,7 +188,7 @@ struct NdnsfEpRelay
         counts[field] |= static_cast<std::uint64_t>(header[field * 8 + index]) << (8 * index);
     frame.experts = static_cast<std::size_t>(counts[0]);
     frame.rows = static_cast<std::size_t>(counts[1]);
-    if (frame.experts == 0 || frame.experts > MAX_BLOCK_EXPERTS) return false;
+    if (frame.experts == 0 || frame.experts > MAX_ROUTES) return false;
     if (frame.rows == 0 || frame.rows > MAX_BLOCK_ROWS) return false;
     if (rowValues) expectedValues = frame.rows * WIDTH;
     std::vector<std::uint8_t> bytes(frame.experts * 8 + expectedValues * 4);

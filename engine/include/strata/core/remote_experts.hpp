@@ -2,6 +2,7 @@
 
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
+#include "strata/core/ndnsf-ep-relay.hpp"
 
 #include <cuda_runtime.h>
 
@@ -31,7 +32,8 @@ public:
     bool open(int device, int slots, int64_t layers, int64_t experts,
               const std::vector<std::pair<int32_t, int32_t>>& ranked,
               const ExpertCache& primary, ExpertSource& source,
-              std::vector<uint8_t>& claimed, std::string& err, bool auto_size = false);
+              std::vector<uint8_t>& claimed, std::string& err, bool auto_size = false,
+              NdnsfEpRelay::PromptHandler prompt = nullptr);
     void close();
 
     /// `kind` is the primary verifier's classification (-1 = CPU candidate),

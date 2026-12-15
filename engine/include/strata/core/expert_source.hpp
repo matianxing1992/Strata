@@ -1424,6 +1424,7 @@ public:
     bool ram_short() const { return ram_short_; }
     /// #633: set by `open` when the RAM available is less than the arena needs (a recommendation; it still loads)
     const std::string& ram_warning() const { return ram_warning_; }
+    uint64_t loaded_bytes() const { return loaded_bytes_; }
     uint64_t pinned_arena_bytes() const { return pinned_bytes_; }   ///< what the driver registered (the pinned prefix, or the total by need)
     double load_gib_per_second() const { return gib_per_s_; }
     // Loader fix: the load, split.  `load_seconds()` is the wall clock of the load loop; the other two are
@@ -1460,6 +1461,9 @@ private:
     PadMap pad_;
     /// where blob (layer, expert) starts in the arena: the ONE address function of this class
     uint64_t arena_off(int64_t layer, int64_t expert) const;
+    uint64_t loaded_bytes_ = 0;
+    int stripe_rank_ = 0, stripe_degree_ = 1;
+    std::vector<uint64_t> stripe_offsets_;
     std::vector<std::pair<int32_t, int32_t>> pin_pairs_;
     size_t pin_first_ = (size_t) -1;   // pin_pairs_[0, pin_first_) are the first tier (see set_pin_priority)
     std::vector<uint64_t> pin_start_, pin_end_;

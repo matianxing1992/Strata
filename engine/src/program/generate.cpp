@@ -124,6 +124,7 @@
 #include "strata/prefill/kva.hpp"
 #include "strata/prefill/kva_floor.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/prefill/ndnsf-ep.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
 #include "strata/prefill/own_only_switches.hpp"
 #include "strata/prefill/gp100_prompt_default.hpp"
@@ -5317,6 +5318,8 @@ int main(int argc, char** argv) {
     if (ndnsf_ep.requested && (!ndnsf_ep.valid() || !o.serve ||
         (ndnsf_ep.strict && (ndnsf_ep.partitionIndex != o.expert_partition_index ||
                              ndnsf_ep.partitionCount != o.expert_partition_count ||
+                             ndnsf_ep.partitionCount > strata::core::kCompiledGeometry.n_expert ||
+                             (ndnsf_ep.layer < 0 && (o.mmap_experts || !o.shared_expert_arena.empty())) ||
                              o.expert_cache_remote[0] <= 0 || o.expert_cache_remote[1] > 0 ||
                              o.expert_cache_remote[2] > 0)) ||
         (!two_role && multi_gpu) ||
@@ -9734,7 +9737,7 @@ int main(int argc, char** argv) {
         strata::core::pin_note_arena(arena_src.pinned_arena_bytes());
         strata::core::pin_sim_report("after the expert arena");
         strata::core::pin_reserve_release_soft();
-        if (!arena_ok && arena_src.ram_short()) {
+        if (!arena_ok && arena_src.ram_short() && !(ndnsf_ep.requested && ndnsf_ep.strict)) {
             // one plain line, one next step; the numbers are in err.  With --serve STDOUT TOO, not only stderr: a service
             // setup (llama-swap and its like) keeps the engine's stdout in its log and never shows the stderr this line
             // lived on, so the 2.4x decode loss this fallback costs was invisible until it was measured (#5327).  A plain
@@ -9800,7 +9803,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: WARNING: %s\n", arena_src.ram_warning().c_str());
         std::fprintf(stderr, "strata generate: expert arena: %s\n", arena_src.note().c_str());
         std::fprintf(stderr, "strata generate: loaded %.2f GiB at %.2f GiB/s\n",
-                     (double) strata::kernels::cpu::expert_layout().total / (1024.0 * 1024 * 1024),
+                     (double) arena_src.loaded_bytes() / (1024.0 * 1024 * 1024),
                      arena_src.load_gib_per_second());
 #if defined(__linux__)
         // integrated gfx11 under Linux: the experts are in the arena now; the model files' cached pages are a second copy.  The reads of
@@ -11291,7 +11294,7 @@ int main(int argc, char** argv) {
             if (remote_opt) remote_opt->attach(remote_experts[(size_t) r]);
             if (!remote_experts[(size_t) r].open(remote_dev[r], o.expert_cache_remote[(size_t) r],
                      g.n_layers, g.n_expert, by_device[(size_t) r], xcache, *srcp, claimed, err,
-                     o.expert_cache_remote_auto[(size_t) r])) {
+                     o.expert_cache_remote_auto[(size_t) r], strata::prefill::computeExpertBlock)) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
             }

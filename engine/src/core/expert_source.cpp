@@ -6612,7 +6612,8 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
 // `unbuffered` (Windows, experts_unbuffered): each chunk's 4 KiB-aligned window is read with FILE_FLAG_NO_BUFFERING into
 // an aligned buffer and scattered into the blobs - no copy through the file cache when the drive is read anyway.
 LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata::kernels::cpu::ExpertLayout& lay,
-                            int threads, bool unbuffered, const std::atomic<int>* ready, const PadMap* pad) {
+                            int threads, bool unbuffered, const std::atomic<int>* ready, const PadMap* pad,
+                            int rank, int degree, const std::vector<uint64_t>& offsets) {
     // where blob (l, e) goes in `dst`: packed (experts.bin) or the padded layout of pin by need
     auto dst_blob = [&lay, pad](int64_t l, int64_t e) -> uint64_t {
         return pad != nullptr ? pad->blob_off(l, e) : lay.blob_offset(l, e);
@@ -6711,7 +6712,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
             st.error = err.empty() ? "unreadable shard while reading the experts from the GGUF" : err;
             return st;
         }
-        st.bytes = lay.total;
+        st.bytes = degree > 1 ? offsets.back() : lay.total;
         st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         return st;
     }
@@ -6747,6 +6748,19 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                 }
                 FILE* const f = file.f;
                 const uint64_t src = lay.gguf_off[(size_t) (3 * l + r)];
+                if (degree > 1) {
+                    // The native GGUF tensors are expert-major per projection.
+                    // Read only this rank's blobs, directly into its compact arena.
+                    for (int64_t e = rank; e < lay.n_expert; e += degree) {
+                        const uint64_t offset = offsets[l] + (e / degree) * blob + at[r];
+                        if (STRATA_FSEEK64(f, src + e * per[r]) != 0 ||
+                            std::fread(dst + offset, 1, per[r], f) != per[r]) {
+                            bad = true;
+                            return;
+                        }
+                    }
+                    continue;
+                }
                 const uint64_t total = per[r] * (uint64_t) lay.n_expert;
                 const uint64_t chunk = per[r] * 16;           // 16 experts per read
                 buf.resize((size_t) chunk);
@@ -6773,7 +6787,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
         st.error = "short read or unreadable shard while reading the experts from the GGUF";
         return st;
     }
-    st.bytes = lay.total;
+    st.bytes = degree > 1 ? offsets.back() : lay.total;
     st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return st;
 }
@@ -6792,10 +6806,28 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         return false;
     }
     const int64_t blob = (int64_t) lay.max_blob;
-    const uint64_t want = lay.total;
+    uint64_t want = lay.total;
 
     // plan v0.3 P6: no experts.bin in a native pack -> the experts come straight from the GGUF
     const bool from_gguf = !std::ifstream(path, std::ios::binary) && lay.native && !lay.gguf_off.empty() && !gguf_.empty();
+    const auto& ep = NdnsfEpRelay::settings();
+    if (ep.requested && ep.strict && ep.layer < 0) {
+        if (!from_gguf || !shared_arena_file.empty() || pin_by_need_ ||
+            ep.partitionCount < 2 || ep.partitionCount > n_expert || !ep.valid()) {
+            err = "NDNSF EP requires an independent native GGUF expert arena";
+            return false;
+        }
+        stripe_degree_ = ep.partitionCount;
+        stripe_rank_ = ep.partitionIndex;
+        const auto count = (n_expert - 1 - stripe_rank_) / stripe_degree_ + 1;
+        stripe_offsets_.assign(n_layers + 1, 0);
+        for (int64_t l = 0; l < n_layers; ++l)
+            stripe_offsets_[l + 1] = stripe_offsets_[l] + lay.blob_bytes(l) * count;
+        want = stripe_offsets_.back();
+        std::fprintf(stderr, "NDNSF_EP_ARENA rank=%d degree=%d experts=%lld bytes=%llu\n",
+                     stripe_rank_, stripe_degree_, (long long)(count * n_layers), (unsigned long long)want);
+    }
+    loaded_bytes_ = want;
     // SIZE CHECK BEFORE THE ALLOCATION, not after.  A wrong pack should name the two numbers rather than spend
     // 34 GB and a minute of loading first.
     if (from_gguf) {
@@ -6829,6 +6861,10 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     static const bool arena_mmap = false;   // POSIX mmap/madvise: Linux only for now
 #else
     static const bool arena_mmap = [] { const char* v = std::getenv("STRATA_ARENA_MMAP"); return v && v[0] == '1'; }();
+    if (arena_mmap && stripe_degree_ > 1) {
+        err = "NDNSF EP cannot share a mapped arena";
+        return false;
+    }
     if (arena_mmap) {
         const uint64_t file_bytes = want + (uint64_t) blob;
         uint64_t have = 0;
@@ -7022,7 +7058,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     // longer than the file: a copy of a whole VRAM slot (the largest blob) may then start at any expert.
     std::vector<uint64_t> bounds, loff, lbytes;
     for (int64_t l = 0; l < n_layers; ++l) {
-        bounds.push_back(lay.layer_offset(l));
+        bounds.push_back(stripe_degree_ > 1 ? stripe_offsets_[l] : lay.layer_offset(l));
         loff.push_back(lay.layer_offset(l));
         lbytes.push_back(lay.blob_bytes(l) * (uint64_t) n_expert);
     }
@@ -7173,7 +7209,8 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         st.seconds = 0.0;
         std::fprintf(stderr, "strata generate: shared expert arena: already filled by another engine; the read is skipped\n");
     } else if (from_gguf) {
-        st = load_experts_gguf(gguf_, a->data(), lay, readers, unbuffered, rp, padded_ ? &pad_ : nullptr);
+        st = load_experts_gguf(gguf_, a->data(), lay, readers, unbuffered && stripe_degree_ == 1,
+                               rp, padded_ ? &pad_ : nullptr, stripe_rank_, stripe_degree_, stripe_offsets_);
     } else {
         if (unbuffered && !padded_) st = load_experts_direct(path, a->data(), loff, lbytes, readers, /*chunk=*/8u << 20, rp);
         if (!unbuffered || padded_ || (!st.ok && st.error.empty()))   // unaligned ranges / the padded layout: the buffered reader
@@ -7231,6 +7268,8 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     dev_slice_.clear();
     slice_bytes_ = a->slice_bytes;
     pin_start_.clear(); pin_end_.clear(); pin_dev_.clear(); layer_pcie_.clear();
+    blobs_ = n_layers * n_expert;
+    n_expert_ = n_expert;
     ranges_ = false;
     if (a->by_need) {
         // device alias of each registered range's start (device_alias adds the blob's distance from it); one
@@ -7252,7 +7291,6 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             pinned_bytes_ = 0;
         } else {
             layer_pcie_.assign((size_t) n_layers, 0);
-            n_expert_ = n_expert;   // pinned() reads it; the common tail below sets the same value
             for (int64_t l = 0; l < n_layers; ++l)
                 for (int64_t e = 0; e < n_expert && !layer_pcie_[(size_t) l]; ++e)
                     layer_pcie_[(size_t) l] = pinned(l, e) ? 1 : 0;
@@ -7269,8 +7307,6 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             dev_slice_.push_back((const uint8_t*) d);
         }
     }
-    blobs_ = n_layers * n_expert;
-    n_expert_ = n_expert;
     reads_ = 0;
     note_ = a->note;
     gib_per_s_ = st.gib_per_second();
@@ -7293,6 +7329,10 @@ void ArenaExpertSource::close() {
         arena_ = nullptr;
     }
     base_ = nullptr;
+    loaded_bytes_ = 0;
+    stripe_degree_ = 1;
+    stripe_rank_ = 0;
+    stripe_offsets_.clear();
     blobs_ = 0;
     n_expert_ = 0;
 }
@@ -7340,19 +7380,23 @@ int64_t ArenaExpertSource::pin_range_of(uint64_t off, uint64_t len) const {
 }
 
 uint64_t ArenaExpertSource::arena_off(int64_t layer, int64_t expert) const {
+    if (stripe_degree_ > 1)
+        return stripe_offsets_[layer] + (expert / stripe_degree_) *
+            strata::kernels::cpu::expert_layout().blob_bytes(layer);
     return padded_ ? pad_.blob_off(layer, expert) : strata::kernels::cpu::expert_layout().blob_offset(layer, expert);
 }
 
 bool ArenaExpertSource::pcie_layer(int64_t layer) const {
-    if (!ranges_) return device_alias(layer, 0) != nullptr;   // the prefix rule (ExpertSource's default)
+    if (!ranges_) return device_alias(layer, stripe_rank_) != nullptr;   // the prefix rule (ExpertSource's default)
     return layer >= 0 && (size_t) layer < layer_pcie_.size() && layer_pcie_[(size_t) layer] != 0;
 }
 
 bool ArenaExpertSource::pinned(int64_t layer, int64_t expert) const {
-    if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return false;
+    if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_ ||
+        layer >= blobs_ / n_expert_ || expert % stripe_degree_ != stripe_rank_) return false;
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (ranges_) return pin_range_of(arena_off(layer, expert), lay.blob_bytes(layer)) >= 0;   // the whole blob inside ONE registered range
-    return lay.blob_offset(layer, expert) + lay.blob_bytes(layer) <= pinned_bytes_;
+    return arena_off(layer, expert) + lay.blob_bytes(layer) <= pinned_bytes_;
 }
 
 const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) const {
@@ -7365,17 +7409,17 @@ const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) co
     }
     if (dev_slice_.empty() || !pinned(layer, expert)) return nullptr;
     const auto& lay = strata::kernels::cpu::expert_layout();
-    if (slice_bytes_ == 0) return dev_slice_[0] + lay.blob_offset(layer, expert);
+    if (slice_bytes_ == 0) return dev_slice_[0] + arena_off(layer, expert);
     // one registration slice per layer
     if ((size_t) layer >= dev_slice_.size()) return nullptr;
-    return dev_slice_[(size_t) layer] + (uint64_t) expert * lay.blob_bytes(layer);
+    return dev_slice_[(size_t) layer] + (uint64_t)(expert / stripe_degree_) * lay.blob_bytes(layer);
 }
 
 const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {
     if (base_ == nullptr) return nullptr;
     if (layer < 0 || expert < 0 || expert >= n_expert_) return nullptr;
     const int64_t idx = layer * n_expert_ + expert;
-    if (idx < 0 || idx >= blobs_) return nullptr;
+    if (idx < 0 || idx >= blobs_ || expert % stripe_degree_ != stripe_rank_) return nullptr;
     reads_.fetch_add(1, std::memory_order_relaxed);
     // Pointer arithmetic into resident memory.  No fault, no copy, no mapping - which is the entire point of
     // this class over `FileExpertSource`.
@@ -7385,7 +7429,7 @@ const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {
 const uint8_t* ArenaExpertSource::blob_at(int64_t layer, int64_t expert) const {
     if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return nullptr;
     const int64_t idx = layer * n_expert_ + expert;
-    if (idx < 0 || idx >= blobs_) return nullptr;
+    if (idx < 0 || idx >= blobs_ || expert % stripe_degree_ != stripe_rank_) return nullptr;
     return base_ + arena_off(layer, expert);   // (the padded layout of pin by need too)
 }
 
