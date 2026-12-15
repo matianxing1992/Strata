@@ -936,6 +936,11 @@ private:
     int32_t* sel_ = nullptr;
     int32_t* topk_scratch_ = nullptr;   // qsa_block_topk_long's multi-CTA exchange (STRATA_SELECT_LONG=1 only)
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;
+    float* diag_parts_ = nullptr;
+    float* diag_hit_ = nullptr;
+    int32_t* diag_ids_ = nullptr;
+    float* diag_x_ = nullptr;
+    float* diag_q8_ = nullptr;
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;
     int32_t* plan_ = nullptr;                                     // device copy of the plan block
     uint8_t* staging_ = nullptr;                                  // VRAM slots for the PCIe share of the misses

@@ -5578,15 +5578,22 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int32_t expert = ids[i];
                 if (expert < 0 || expert >= d.n_expert) continue;
                 if (two_role) {
-                    // The peer role holds every expert outside this role's
-                    // share, so those are the ones to relay.
-                    if (!ndnsf_ep.owns(expert)) ep_ids[found++] = expert;
+                    // Only relay experts the helper actually holds. Everything else
+                    // must stay on the primary plan, including primary GPU/PCIe fallback.
+                    if (!ndnsf_ep.owns(expert) && d.remote_count > 0 &&
+                        d.remote[0]->holds(d.layers, expert))
+                        ep_ids[found++] = expert;
                     continue;
                 }
                 if (d.host_res[(size_t) d.layers * d.n_expert + expert] >= 0 &&
                     d.remote[0]->holds(d.layers, expert)) ep_ids[found++] = expert;
             }
             if (found != 2) ep_ids[0] = ep_ids[1] = -1;
+            if (std::getenv("STRATA_NDNSF_EP_NO_HELPER")) ep_ids[0] = ep_ids[1] = -1;
+            if (ndnsf_ep.requested && std::getenv("STRATA_NDNSF_EP_DIAG"))
+                std::fprintf(stderr, "NDNSF_PLANNER_EP layer=%lld n_tok=%lld ep=%d,%d\n",
+                             (long long) d.layers, (long long) n_tok,
+                             (int) ep_ids[0], (int) ep_ids[1]);
         }
         auto helper_holds = [&](int32_t e) {
             if (ndnsf_ep.requested) return e >= 0 && (e == ep_ids[0] || e == ep_ids[1]);
@@ -5687,7 +5694,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 continue;
             }
             if (e >= 0 && e < d.n_expert) {
-                const int32_t slot = d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e];
+                const int32_t slot = std::getenv("NDNSF_FORCE_NO_HIT")
+                  ? -1 : d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e];
                 if (helper_holds(e) && ndnsf_ep.requested) {
                     // GPU-resident rows run on the helper instead of entering the primary plan.
                 } else if (slot >= 0) {
@@ -5714,6 +5722,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     ++miss_rank;
                 }
             }
+            if (const char* forced = std::getenv("STRATA_NDNSF_EP_FORCE_CPU_EXPERT");
+                forced != nullptr && e == std::atoi(forced)) kd = -1;
             for (int64_t i = i0; i < n; ++i)
                 if (first_of[i] == i0) kind[i] = kd;
             if (kd != 0 || P.device_hits_only) continue;   // the VRAM groups first; skipped when planned on-device
@@ -5755,6 +5765,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             int cq[64], nc = 0;
             for (int q = 0; q < fetches; ++q) {
                 const int32_t e = ids[pcie_i0[q]];
+                if (d.cache_partition_count > 1 &&
+                    (e % d.cache_partition_count) != d.cache_partition_index) continue;
                 if (use[e] >= d.fetch_min && (d.in_flight.empty() || d.in_flight[lb + (size_t) e] == 0)) cq[nc++] = q;
             }
             std::stable_sort(cq, cq + nc, [&](int a, int b) { return use[ids[pcie_i0[a]]] > use[ids[pcie_i0[b]]]; });
@@ -5777,6 +5789,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                                                                    : (size_t) slot * (size_t) d.cache_blob));
                 d.res_mut[lb + (size_t) v] = -1;   // kNotResident
                 d.res_mut[lb + (size_t) e] = slot;
+                if (std::getenv("STRATA_NDNSF_EP_DIAG"))
+                    std::fprintf(stderr, "NDNSF_FETCH_SWAP layer=%lld e=%d v=%d part=%d/%d\n",
+                                 (long long) d.layers, (int) e, (int) v,
+                                 (int) d.cache_partition_index, (int) d.cache_partition_count);
                 ++d.fetch_admitted;
                 d.res_dirty = true;
                 d.res_dirty_idx.push_back((int32_t) (lb + (size_t) v));
@@ -6070,6 +6086,34 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (!d.remote[r]->finish(out, remote_error)) {
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
+    }
+    if (const char* const oracleDir = std::getenv("NDNSF_MOE_ORACLE_DIR")) {
+        static int mainOracleIndex = 0;
+        const int targetLayer = std::getenv("NDNSF_MOE_ORACLE_LAYER")
+            ? std::atoi(std::getenv("NDNSF_MOE_ORACLE_LAYER")) : 18;
+        if (d.layers == targetLayer && n_tok * k > 0) {
+            const int thisIndex = mainOracleIndex++;
+            const std::string suffix = "_" + std::to_string(thisIndex);
+            const std::string dir(oracleDir);
+            FILE* const output = std::fopen((dir + "/main_out" + suffix + ".bin").c_str(), "wb");
+            FILE* const idsFile = std::fopen((dir + "/main_ids" + suffix + ".bin").c_str(), "wb");
+            FILE* const xFile = std::fopen((dir + "/main_x" + suffix + ".bin").c_str(), "wb");
+            FILE* const kindFile = std::fopen((dir + "/main_kind" + suffix + ".bin").c_str(), "wb");
+            FILE* const metaFile = std::fopen((dir + "/main_meta" + suffix + ".txt").c_str(), "w");
+            if (output != nullptr && idsFile != nullptr && xFile != nullptr && kindFile != nullptr && metaFile != nullptr) {
+                std::fwrite(out, sizeof(float), (size_t) (n_tok * k) * (size_t) strata::kernels::cpu::H, output);
+                std::fwrite(ids, sizeof(int32_t), (size_t) (n_tok * k), idsFile);
+                std::fwrite(x_f, sizeof(float), (size_t) n_tok * (size_t) strata::kernels::cpu::H, xFile);
+                std::fwrite(kind, sizeof(int32_t), (size_t) (n_tok * k), kindFile);
+                std::fprintf(metaFile, "index %d layer %lld n_tok %lld k %lld\n",
+                             thisIndex, (long long) d.layers, (long long) n_tok, (long long) k);
+            }
+            if (metaFile != nullptr) std::fclose(metaFile);
+            if (kindFile != nullptr) std::fclose(kindFile);
+            if (xFile != nullptr) std::fclose(xFile);
+            if (idsFile != nullptr) std::fclose(idsFile);
+            if (output != nullptr) std::fclose(output);
+        }
     }
     if (d.peer != nullptr) {                 // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;

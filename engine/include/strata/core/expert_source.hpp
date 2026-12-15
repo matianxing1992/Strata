@@ -695,6 +695,10 @@ struct ExpertDispatch {
     /// of staging - a swap with no RAM read of its own.  `res_mut` is `host_res`, written here (and listed in
     /// `res_dirty_idx`); `in_flight`: experts the adaptive tier is copying in.
     int fetch_admit = 0;
+    // Spec 285 two-role partition: the fetch-admit swap must not move a
+    // primary slot to an expert outside this cache's share.
+    int32_t cache_partition_index = 0;
+    int32_t cache_partition_count = 1;
     float fetch_min = 1.0f, fetch_margin = 0.5f;
     int32_t* res_mut = nullptr;
     std::vector<uint8_t> in_flight;

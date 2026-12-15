@@ -18,6 +18,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
 #include <vector>
 #if defined(__linux__)
 #include <cctype>
@@ -426,6 +427,7 @@ bool PeerExperts::bind_verifier_buffers(int par, volatile uint32_t* h_seq, volat
     if (h_seq) ok &= (cudaHostGetDevicePointer((void**) &d_seq_[par], (void*) h_seq, 0) == cudaSuccess);
     if (h_flag) ok &= (cudaHostGetDevicePointer((void**) &d_target_flag_p_[par], (void*) h_flag, 0) == cudaSuccess);
     if (h_x) ok &= (cudaHostGetDevicePointer((void**) &d_m_x_[par], (void*) h_x, 0) == cudaSuccess);
+    if (h_x) h_m_x_[par] = h_x;
     if (h_ids) ok &= (cudaHostGetDevicePointer((void**) &d_m_ids_[par], (void*) h_ids, 0) == cudaSuccess);
     if (h_ymiss) ok &= (cudaHostGetDevicePointer((void**) &d_m_ymiss_[par], (void*) h_ymiss, 0) == cudaSuccess);
     if (!ok) {
@@ -489,10 +491,63 @@ bool PeerExperts::launch_window(int par, int64_t lb, int64_t le, int T, int k, u
 
         auto L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
         if (f.had_d) { L.had_block = f.had_block; L.d_signs = d_sh_; }
+        const int64_t kernelCap = (int64_t) n * k;
         strata::kernels::native_expert_grouped(
             L, pl->ptr, pl->start, pl->count, pl->dst, pl->tok,
-            CAP, CAP, d_q8_, d_scratch_, d_out_, s
+            kernelCap, kernelCap, d_q8_, d_scratch_, d_out_, s, 4
         );
+        if (const char* const oracleDir = std::getenv("NDNSF_MOE_ORACLE_DIR")) {
+            static bool oracleDumped = false;
+            const int oracleLayer = std::getenv("NDNSF_MOE_ORACLE_LAYER")
+                ? std::atoi(std::getenv("NDNSF_MOE_ORACLE_LAYER")) : 18;
+            if (!oracleDumped && l == (int64_t) oracleLayer &&
+                cudaStreamSynchronize(s) == cudaSuccess) {
+                PeerPlanDevice plan{};
+                if (cudaMemcpy(&plan, pl, sizeof(plan), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    plan.count[1] > 0) {
+                    const int32_t entry = plan.out_row[0];
+                    const int32_t token = plan.tok[0];
+                    std::vector<int32_t> ids((size_t) n * k);
+                    std::vector<float> xrow((size_t) H), outrow((size_t) H);
+                    if (entry >= 0 && entry < n * k && token >= 0 && token < n &&
+                        cudaMemcpy(ids.data(), d_ids_m + (size_t) tb * k,
+                                   ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                        cudaMemcpy(outrow.data(), d_out_, (size_t) H * sizeof(float),
+                                   cudaMemcpyDeviceToHost) == cudaSuccess) {
+                        const float* const hostX = h_m_x_[par];
+                        const float hostFirst = hostX != nullptr
+                          ? hostX[(size_t) (tb + token) * H] : -12345.0f;
+                        if (hostX != nullptr) {
+                            std::memcpy(xrow.data(), hostX + (size_t) (tb + token) * H,
+                                        (size_t) H * sizeof(float));
+                        }
+                        const std::string dir(oracleDir);
+                        auto writeFile = [&](const char* name, const void* data, size_t bytes) {
+                            const std::string path = dir + "/" + name;
+                            FILE* const file = std::fopen(path.c_str(), "wb");
+                            if (file != nullptr) {
+                                std::fwrite(data, 1, bytes, file);
+                                std::fclose(file);
+                            }
+                        };
+                        writeFile("x.bin", xrow.data(), xrow.size() * sizeof(float));
+                        writeFile("out.bin", outrow.data(), outrow.size() * sizeof(float));
+                        writeFile("ids.bin", ids.data(), ids.size() * sizeof(int32_t));
+                        writeFile("plan.bin", &plan, sizeof(plan));
+                        const std::string meta = "layer " + std::to_string(l) +
+                            " n " + std::to_string(n) + " k " + std::to_string(k) +
+                            " tb " + std::to_string(tb) + " rows " + std::to_string(plan.count[1]) +
+                            " groups " + std::to_string(plan.count[0]) +
+                            " entry " + std::to_string(entry) + " expert " + std::to_string(ids[entry]) +
+                            " token " + std::to_string(token) +
+                            " hostX " + (hostX != nullptr ? "yes" : "no") +
+                            " hostFirst " + std::to_string(hostFirst) + "\n";
+                        writeFile("meta.txt", meta.data(), meta.size());
+                        oracleDumped = true;
+                    }
+                }
+            }
+        }
 
         strata::kernels::scatter_rows_and_signal_fixed_f32(
             d_out_, d_ymiss_m + (size_t) tb * k * H, pl->out_row, pl->count + 1, (int) n_entries, H,

@@ -103,6 +103,9 @@ private:
     std::vector<int32_t> start_, dst_, tok_, original_row_;
     std::vector<int32_t> relay_dst_;
     std::vector<unsigned long long> ptr_;
+    int64_t oracle_n_tok_ = 0;
+    int64_t oracle_layer_ = -1;
+    bool oracle_dumped_ = false;
 };
 
 /// STRATA_PREFILL_HELPER_SOURCE (opt-in): the prompt path's view of the expert tiers, where a blob a helper

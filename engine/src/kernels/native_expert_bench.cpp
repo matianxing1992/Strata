@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
     const int iters = argc > 7 ? std::atoi(argv[7]) : 200;
     const int NTOK = 8;
     if (T < 1 || T > NTOK || G < 1) { std::fprintf(stderr, "tokens 1..8, groups >= 1\n"); return 2; }
-    const int64_t H = 2560, FF_FULL = 640, FF = FF_FULL;   // Flash-Next's expert geometry
+    const int64_t H = 2048, FF_FULL = 512, FF = FF_FULL;   // Qwen4-35B-A3B expert geometry
     int failures = 0;
     cudaStream_t s;
     cudaStreamCreate(&s);
@@ -87,7 +87,14 @@ int main(int argc, char** argv) {
         const size_t drow = dsz / H, drow_full = dsz_full / H;
         std::vector<uint8_t> blobs((size_t) G * f.bytes);
         for (int g = 0; g < G; ++g) {
-            const size_t E = (size_t) ((g * 37 + 5) % 256);
+            const int requestedExpert = std::getenv("ORACLE_EXPERT")
+              ? std::atoi(std::getenv("ORACLE_EXPERT")) : -1;
+            if (requestedExpert >= 256 || requestedExpert < -1) {
+                std::fprintf(stderr, "ORACLE_EXPERT must be 0..255\n");
+                return 2;
+            }
+            const size_t E = (size_t) (requestedExpert >= 0
+              ? requestedExpert : (g * 37 + 5) % 256);
             uint8_t* b = blobs.data() + (size_t) g * f.bytes;
             std::memcpy(b, gguf.tensor_data(*t[0]) + E * ff.up_off, f.up_off);
             std::memcpy(b + f.up_off, gguf.tensor_data(*t[1]) + E * ff.up_off, f.up_off);
@@ -98,6 +105,17 @@ int main(int argc, char** argv) {
         std::normal_distribution<float> nd(0.f, 1.f);
         std::vector<float> x((size_t) NTOK * H);
         for (auto& v : x) v = nd(rng);
+        if (const char* const activationPath = std::getenv("ORACLE_ACTIVATION")) {
+            FILE* const activation = std::fopen(activationPath, "rb");
+            const size_t expected = (size_t) T * H;
+            if (activation == nullptr ||
+                std::fread(x.data(), sizeof(float), expected, activation) != expected) {
+                if (activation != nullptr) std::fclose(activation);
+                std::fprintf(stderr, "ORACLE_ACTIVATION: cannot read %zu floats\n", expected);
+                return 2;
+            }
+            std::fclose(activation);
+        }
         const int NE = G * T;
         // BENCH_CAP=n: the launch is sized for n possible groups (the engine passes n_tokens * K), G of them real: what the empty block rows cost
         const int CAP = std::getenv("BENCH_CAP") ? std::max(G, std::atoi(std::getenv("BENCH_CAP"))) : G, CAPE = std::max(NE, CAP);
@@ -136,9 +154,18 @@ int main(int argc, char** argv) {
         cudaMemcpy(ddst, dst.data(), (size_t) NE * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(dtok, tok.data(), (size_t) NE * 4, cudaMemcpyHostToDevice);
         K::quantize_q8_1_rows((const float*) dx, NTOK, H, dxq, s);
+        if (const char* const q8Path = std::getenv("ORACLE_DUMP_Q8")) {
+            const size_t q8Bytes = (size_t) NTOK * (size_t) H / 32 * 36;
+            std::vector<uint8_t> q8Host(q8Bytes);
+            cudaMemcpyAsync(q8Host.data(), dxq, q8Bytes, cudaMemcpyDeviceToHost, s);
+            cudaStreamSynchronize(s);
+            FILE* const qf = std::fopen(q8Path, "wb");
+            if (qf != nullptr) { std::fwrite(q8Host.data(), 1, q8Bytes, qf); std::fclose(qf); }
+        }
+        const int oracleGy = std::getenv("ORACLE_GY") ? std::atoi(std::getenv("ORACLE_GY")) : 0;
         auto run = [&](int m, int phase) {
             K::native_expert_set_mode(m, phase);
-            K::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, CAP, CAPE, dxq, dscr, dout, s);
+            K::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, CAP, CAPE, dxq, dscr, dout, s, oracleGy);
         };
         std::vector<float> ref((size_t) NE * H), got((size_t) NE * H);
         cudaMemsetAsync(dout, 0xff, got.size() * 4, s);
@@ -148,6 +175,16 @@ int main(int argc, char** argv) {
         run(mode, 0);
         cudaMemcpyAsync(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost, s);
         if (cudaStreamSynchronize(s) != cudaSuccess) { std::printf("layer %d: CUDA error\n", l); return 1; }
+        if (const char* const outputPath = std::getenv("ORACLE_OUTPUT")) {
+            FILE* const output = std::fopen(outputPath, "wb");
+            if (output == nullptr ||
+                std::fwrite(got.data(), sizeof(float), got.size(), output) != got.size()) {
+                if (output != nullptr) std::fclose(output);
+                std::fprintf(stderr, "ORACLE_OUTPUT: cannot write %zu floats\n", got.size());
+                return 2;
+            }
+            std::fclose(output);
+        }
         size_t ndiff = 0;
         double worst = 0;
         for (size_t i = 0; i < ref.size(); ++i)

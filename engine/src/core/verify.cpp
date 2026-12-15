@@ -12,6 +12,7 @@
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include <unistd.h>
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/pending_cuda_error.hpp"
 #include "strata/core/window_evict.hpp"
@@ -1441,6 +1442,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         tail_snap_ = b.take<float>(nQ * TS);
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
+        diag_parts_ = b.take<float>(T * K * N);
+        diag_hit_ = b.take<float>(T * K * N);
+        diag_ids_ = reinterpret_cast<int32_t*>(b.take<float>(T * K));
+        diag_x_ = b.take<float>(T * N);
+        diag_q8_ = reinterpret_cast<float*>(b.take<float>((size_t) T * (size_t) (N / 32) * 9));
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
         staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * strata::kernels::cpu::expert_layout().max_blob);
@@ -1816,7 +1822,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
     // a batch window is one group; a window past kVerifyMaxT tokens is always two (--lookup-max-t: each group holds
     // at most kVerifyMaxT, what the per-group kernels and the CPU experts take)
-    const int G = ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ && !tree_rec_ ? 2 : 1;
+    const bool singleGroup = std::getenv("STRATA_SINGLE_GROUP") != nullptr;
+    const int G = !singleGroup && ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ && !tree_rec_ ? 2 : 1;
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
     const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !STRATA_QFUSE_BLOCKS_SELF_COMMIT() && one_token_self_commit();   // see Verifier::commit
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
@@ -3735,6 +3742,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         float* hit_out = hit_out_ + (size_t) tb * K * N;
         float* parts_out = parts_ + (size_t) tb * K * N;
         const auto& lay = strata::kernels::cpu::expert_layout();
+        if (l == 18 && std::getenv("NDNSF_MOE_DIAG")) {
+            const auto& f = lay.fmt[(size_t) l];
+            std::fprintf(stderr, "NDNSF_MOE_DIAG layer18 native=%d gu=%d d=%d had_gu=%d had_d=%d\n",
+                         (int) lay.native, (int) f.gu_type, (int) f.d_type, (int) f.had_gu, (int) f.had_d);
+        }
+        if (l == 18 && std::getenv("NDNSF_MOE_REDO_Q8")) {
+            strata::kernels::quantize_q8_1_rows(mixed_ + (size_t) tb * (size_t) N, n, N,
+                                                nat_xq_ + (size_t) tb * (size_t) (N / 32) * 36, cs);
+        }
         // plan v0.3 P6: the VRAM groups now; the PCIe groups once the copy engine has landed them in staging.
         // `gy`: the native launch's groups side by side (0: cap, one block row per possible group).
         // `vram`: the groups point into this GPU's expert slots - a layer STRATA_EXPERT_NIBBLE converted holds its
@@ -3834,6 +3850,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               native_moe_combine_enabled() && n <= 8 &&
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+            if (const char* const dumpDir = std::getenv("NDNSF_MOE_DUMP_PARTS")) {
+                const int dumpLayer = std::getenv("NDNSF_MOE_DUMP_LAYER")
+                    ? std::atoi(std::getenv("NDNSF_MOE_DUMP_LAYER")) : 18;
+                if ((int) l == dumpLayer) {
+                    const cudaError_t de = cudaMemcpyAsync(diag_parts_ + (size_t) tb * (size_t) K * (size_t) N,
+                                                           parts_out, (size_t) n * (size_t) K * (size_t) N * sizeof(float),
+                                                           cudaMemcpyDeviceToDevice, cs);
+                    if (de == cudaSuccess) {
+                        const cudaError_t he = cudaMemcpyAsync(diag_hit_ + (size_t) tb * (size_t) K * (size_t) N,
+                                                               hit_out, (size_t) n * (size_t) K * (size_t) N * sizeof(float),
+                                                               cudaMemcpyDeviceToDevice, cs);
+                        if (he != cudaSuccess) { err = "verify: diagnostic hit snapshot"; return false; }
+                    }
+                    if (de != cudaSuccess) {
+                        err = "verify: diagnostic parts snapshot: " + std::string(cudaGetErrorString(de));
+                        return false;
+                    }
+                }
+            }
         } else {
             strata::dispatch::notef("experts layer: partial residency, plan from %ld (1 = device plan, 0 = host pool), pcie_mode=%ld, remote_opt=%ld", (long) device_plan_, (long) sink_.pcie_mode, (long) (remote_opt_ != nullptr));
             if (device_plan_) {   // E-6: skipped when the device planned this group (all its experts resident)
@@ -3875,7 +3910,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 21, grp);
             // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
             // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-            grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
+            grouped(p_ptr2, p_start2, p_counts + 2, 0, hit_out, false);
             stamp(l, 22, grp);
             if (!l2pf.empty() && !device_plan_ && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_stream_on() && sh_cs_ != nullptr &&
                 ev_fork_ != nullptr && ev_join_ != nullptr) {
@@ -3922,6 +3957,51 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld", (long) (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr), (long) hits_in_combine);
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+            if (const char* const dumpDir = std::getenv("NDNSF_MOE_DUMP_PARTS")) {
+                const int dumpLayer = std::getenv("NDNSF_MOE_DUMP_LAYER")
+                    ? std::atoi(std::getenv("NDNSF_MOE_DUMP_LAYER")) : 18;
+                if ((int) l == dumpLayer) {
+                    const cudaError_t de = cudaMemcpyAsync(diag_parts_ + (size_t) tb * (size_t) K * (size_t) N,
+                                                           parts_out, (size_t) n * (size_t) K * (size_t) N * sizeof(float),
+                                                           cudaMemcpyDeviceToDevice, cs);
+                    if (de != cudaSuccess) {
+                        err = "verify: diagnostic parts snapshot: " + std::string(cudaGetErrorString(de));
+                        return false;
+                    }
+                    const cudaError_t he = cudaMemcpyAsync(diag_hit_ + (size_t) tb * (size_t) K * (size_t) N,
+                                                           hit_out, (size_t) n * (size_t) K * (size_t) N * sizeof(float),
+                                                           cudaMemcpyDeviceToDevice, cs);
+                    if (he != cudaSuccess) {
+                        err = "verify: diagnostic hit snapshot: " + std::string(cudaGetErrorString(he));
+                        return false;
+                    }
+                    const cudaError_t ie = cudaMemcpyAsync(diag_ids_ + (size_t) tb * (size_t) K,
+                                                           ids_ + (size_t) tb * (size_t) K,
+                                                           (size_t) n * (size_t) K * sizeof(int32_t),
+                                                           cudaMemcpyDeviceToDevice, cs);
+                    if (ie != cudaSuccess) {
+                        err = "verify: diagnostic ids snapshot: " + std::string(cudaGetErrorString(ie));
+                        return false;
+                    }
+                    const cudaError_t xe = cudaMemcpyAsync(diag_x_ + (size_t) tb * (size_t) N,
+                                                           mixed_ + (size_t) tb * (size_t) N,
+                                                           (size_t) n * (size_t) N * sizeof(float),
+                                                           cudaMemcpyDeviceToDevice, cs);
+                    if (xe != cudaSuccess) {
+                        err = "verify: diagnostic x snapshot: " + std::string(cudaGetErrorString(xe));
+                        return false;
+                    }
+                    const cudaError_t qe = cudaMemcpyAsync(
+                        diag_q8_ + (size_t) tb * (size_t) (N / 32) * 9,
+                        nat_xq_ + (size_t) tb * (size_t) (N / 32) * 9,
+                        (size_t) n * (size_t) (N / 32) * 36,
+                        cudaMemcpyDeviceToDevice, cs);
+                    if (qe != cudaSuccess) {
+                        err = "verify: diagnostic q8 snapshot: " + std::string(cudaGetErrorString(qe));
+                        return false;
+                    }
+                }
+            }
         }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
         // actually ran (a wait on an event never recorded is a no-op, but saying it outright reads better).
@@ -5579,6 +5659,82 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
             }
         }
+    }
+    if (const char* const dumpDir = std::getenv("NDNSF_MOE_DUMP_PARTS")) {
+        const int dumpLayer = std::getenv("NDNSF_MOE_DUMP_LAYER")
+            ? std::atoi(std::getenv("NDNSF_MOE_DUMP_LAYER")) : 18;
+        const size_t count = (size_t) T * (size_t) ss_->k * (size_t) g_->n_embd;
+        std::vector<float> host(count);
+        if (cudaMemcpy(host.data(), diag_parts_, count * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = "verify: diagnostic parts copy";
+            return false;
+        }
+        const std::string path = std::string(dumpDir) + "/parts_l" + std::to_string(dumpLayer) +
+            "_pos" + std::to_string(pos0) + "_p" + std::to_string((long) ::getpid()) + ".bin";
+        FILE* const file = std::fopen(path.c_str(), "wb");
+        if (file == nullptr || std::fwrite(host.data(), sizeof(float), count, file) != count) {
+            if (file != nullptr) std::fclose(file);
+            err = "verify: diagnostic parts write";
+            return false;
+        }
+        std::fclose(file);
+        std::vector<float> hit(count);
+        if (cudaMemcpy(hit.data(), diag_hit_, count * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = "verify: diagnostic hit copy";
+            return false;
+        }
+        const std::string hitPath = std::string(dumpDir) + "/hit_l" + std::to_string(dumpLayer) +
+            "_pos" + std::to_string(pos0) + "_p" + std::to_string((long) ::getpid()) + ".bin";
+        FILE* const hitFile = std::fopen(hitPath.c_str(), "wb");
+        if (hitFile == nullptr || std::fwrite(hit.data(), sizeof(float), count, hitFile) != count) {
+            if (hitFile != nullptr) std::fclose(hitFile);
+            err = "verify: diagnostic hit write";
+            return false;
+        }
+        std::fclose(hitFile);
+        std::vector<int32_t> idsHost((size_t) T * (size_t) ss_->k);
+        if (cudaMemcpy(idsHost.data(), diag_ids_, idsHost.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = "verify: diagnostic ids copy";
+            return false;
+        }
+        const std::string idsPath = std::string(dumpDir) + "/ids_l" + std::to_string(dumpLayer) +
+            "_pos" + std::to_string(pos0) + "_p" + std::to_string((long) ::getpid()) + ".bin";
+        FILE* const idsFile = std::fopen(idsPath.c_str(), "wb");
+        if (idsFile == nullptr || std::fwrite(idsHost.data(), sizeof(int32_t), idsHost.size(), idsFile) != idsHost.size()) {
+            if (idsFile != nullptr) std::fclose(idsFile);
+            err = "verify: diagnostic ids write";
+            return false;
+        }
+        std::fclose(idsFile);
+        std::vector<float> xHost((size_t) T * (size_t) g_->n_embd);
+        if (cudaMemcpy(xHost.data(), diag_x_, xHost.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = "verify: diagnostic x copy";
+            return false;
+        }
+        const std::string xPath = std::string(dumpDir) + "/x_l" + std::to_string(dumpLayer) +
+            "_pos" + std::to_string(pos0) + "_p" + std::to_string((long) ::getpid()) + ".bin";
+        FILE* const xFile = std::fopen(xPath.c_str(), "wb");
+        if (xFile == nullptr || std::fwrite(xHost.data(), sizeof(float), xHost.size(), xFile) != xHost.size()) {
+            if (xFile != nullptr) std::fclose(xFile);
+            err = "verify: diagnostic x write";
+            return false;
+        }
+        std::fclose(xFile);
+        const size_t q8Bytes = (size_t) T * (size_t) (g_->n_embd / 32) * 36;
+        std::vector<uint8_t> q8Host(q8Bytes);
+        if (cudaMemcpy(q8Host.data(), diag_q8_, q8Bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = "verify: diagnostic q8 copy";
+            return false;
+        }
+        const std::string q8Path = std::string(dumpDir) + "/q8_l" + std::to_string(dumpLayer) +
+            "_pos" + std::to_string(pos0) + "_p" + std::to_string((long) ::getpid()) + ".bin";
+        FILE* const q8File = std::fopen(q8Path.c_str(), "wb");
+        if (q8File == nullptr || std::fwrite(q8Host.data(), 1, q8Host.size(), q8File) != q8Host.size()) {
+            if (q8File != nullptr) std::fclose(q8File);
+            err = "verify: diagnostic q8 write";
+            return false;
+        }
+        std::fclose(q8File);
     }
     VDBG("window done\n");
     if (megakernel_stall_take()) {

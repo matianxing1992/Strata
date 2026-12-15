@@ -857,6 +857,30 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
         // that are already in `parts`, and before `post[l]`, whose `moe_combine` reads the sum.  A no-op when
         // there is no VRAM tier or nothing is resident, which is every layer until the cache warms.
         if (hits != nullptr) hits(user, cs, HitPhase::Combine, nullptr, 0);
+        if (const char* const dumpDir = std::getenv("NDNSF_MOE_DUMP_PARTS")) {
+            const int dumpLayer = std::getenv("NDNSF_MOE_DUMP_LAYER")
+                ? std::atoi(std::getenv("NDNSF_MOE_DUMP_LAYER")) : 18;
+            if ((int) l == dumpLayer) {
+                if (cudaStreamSynchronize(cs) != cudaSuccess) {
+                    err = "session_loop: diagnostic parts sync";
+                    return false;
+                }
+                std::vector<float> host((size_t) parts_bytes / sizeof(float));
+                if (cudaMemcpy(host.data(), gr.parts_dev, parts_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    err = "session_loop: diagnostic parts copy";
+                    return false;
+                }
+                const std::string path = std::string(dumpDir) + "/parts_l" +
+                    std::to_string(l) + "_pos" + std::to_string(pos) + ".bin";
+                FILE* const file = std::fopen(path.c_str(), "wb");
+                if (file == nullptr || std::fwrite(host.data(), sizeof(float), host.size(), file) != host.size()) {
+                    if (file != nullptr) std::fclose(file);
+                    err = "session_loop: diagnostic parts write";
+                    return false;
+                }
+                std::fclose(file);
+            }
+        }
         {
             const cudaError_t pe = cudaGraphLaunch(gr.posts[l], cs);
             if (pe != cudaSuccess) {

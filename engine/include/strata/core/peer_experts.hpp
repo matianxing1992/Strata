@@ -160,6 +160,7 @@ private:
     uint32_t* d_seq_[2] = {nullptr, nullptr};
     uint32_t* d_target_flag_p_[2] = {nullptr, nullptr};
     const float* d_m_x_[2] = {nullptr, nullptr};
+    const float* h_m_x_[2] = {nullptr, nullptr};
     const int32_t* d_m_ids_[2] = {nullptr, nullptr};
     float* d_m_ymiss_[2] = {nullptr, nullptr};
     int32_t* d_res_peer_ = nullptr;

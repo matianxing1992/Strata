@@ -17,18 +17,19 @@ namespace strata::core {
 struct NdnsfEpRelay
 {
   static constexpr std::size_t WIDTH = 2048;
+  static constexpr std::size_t MAX_BLOCK_EXPERTS = 4;
   struct Activation
   {
-    std::array<std::int64_t, 2> ids;
+    std::array<std::int64_t, MAX_BLOCK_EXPERTS> ids;
     std::array<float, WIDTH> values;
   };
   struct Contributions
   {
-    std::array<std::int64_t, 2> ids;
-    std::array<float, 2 * WIDTH> values;
+    std::array<std::int64_t, MAX_BLOCK_EXPERTS> ids;
+    std::array<float, MAX_BLOCK_EXPERTS * WIDTH> values;
   };
-  static_assert(sizeof(Activation) == 16 + WIDTH * sizeof(float));
-  static_assert(sizeof(Contributions) == 16 + 2 * WIDTH * sizeof(float));
+  static_assert(sizeof(Activation) == MAX_BLOCK_EXPERTS * sizeof(std::int64_t) + WIDTH * sizeof(float));
+  static_assert(sizeof(Contributions) == MAX_BLOCK_EXPERTS * sizeof(std::int64_t) + MAX_BLOCK_EXPERTS * WIDTH * sizeof(float));
 
   static const NdnsfEpRelay& settings()
   {
@@ -116,7 +117,6 @@ struct NdnsfEpRelay
    * expertCount * rowCount * WIDTH contributions laid out [expert][row].
    */
   static constexpr std::size_t MAX_BLOCK_ROWS = 32;
-  static constexpr std::size_t MAX_BLOCK_EXPERTS = 2;
   static constexpr std::size_t HEADER_BYTES = 16;
 
   struct BlockFrame
@@ -156,7 +156,8 @@ struct NdnsfEpRelay
     return writeAll(fd, bytes.data(), bytes.size());
   }
 
-  static bool readBlock(int fd, BlockFrame& frame, std::size_t expectedValues)
+  static bool readBlock(int fd, BlockFrame& frame, std::size_t expectedValues,
+                        bool rowValues = false)
   {
     std::array<std::uint8_t, HEADER_BYTES> header{};
     if (!readAll(fd, header.data(), header.size())) return false;
@@ -168,6 +169,7 @@ struct NdnsfEpRelay
     frame.rows = static_cast<std::size_t>(counts[1]);
     if (frame.experts == 0 || frame.experts > MAX_BLOCK_EXPERTS) return false;
     if (frame.rows == 0 || frame.rows > MAX_BLOCK_ROWS) return false;
+    if (rowValues) expectedValues = frame.rows * WIDTH;
     std::vector<std::uint8_t> bytes(frame.experts * 8 + expectedValues * 4);
     if (!readAll(fd, bytes.data(), bytes.size())) return false;
     std::size_t offset = 0;

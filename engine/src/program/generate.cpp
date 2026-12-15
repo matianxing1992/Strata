@@ -10691,6 +10691,19 @@ int main(int argc, char** argv) {
     NibbleCache nib_x;
     std::vector<NibbleCache> nib_st;
     nib_st.reserve(stages.size());
+    if (!profile.empty() && o.expert_partition_count > 1) {
+        // Spec 285 two-role EP: the primary cache must only see this role's
+        // share.  Filtering before the profile fill also keeps the fill loop
+        // from stopping at the first pair outside the partition.
+        std::vector<std::pair<int32_t, int32_t>> local;
+        local.reserve(profile.size() / (size_t) o.expert_partition_count + 1);
+        for (const auto& pr : profile)
+            if ((pr.second % o.expert_partition_count) == o.expert_partition_index)
+                local.push_back(pr);
+        profile = std::move(local);
+        std::fprintf(stderr, "strata generate: primary profile keeps %zu of this role's pairs\n",
+                     profile.size());
+    }
     if (profile.empty() && native_pack &&
         xcache.slots() >= g.n_layers * g.n_expert && srcp != nullptr && !o.no_pool) {
         profile.reserve((size_t) (g.n_layers * g.n_expert));
@@ -11207,16 +11220,19 @@ int main(int argc, char** argv) {
                                  "%zu other pairs to fill CUDA1..3\n", profile.size(), ranked.size() - profile.size());
         }
         if (o.expert_partition_count > 1) {
-            // Spec 285 two-role EP: the hard constraint lives in
-            // ExpertCache::admits(); keep the ranked list consistent with it so
-            // slot planning sees this role's share only.
+            // Spec 285 two-role EP: the primary cache keeps this role's share;
+            // the helper cache on the dispatching role keeps the peer's share so
+            // the dispatcher can hand those experts to the expert role.
+            const int wantedPartition = (ndnsf_ep.requested && !ndnsf_ep.remoteRole)
+                ? (o.expert_partition_index + 1) % o.expert_partition_count
+                : o.expert_partition_index;
             std::vector<std::pair<int32_t, int32_t>> share;
             share.reserve(ranked.size() / (size_t) o.expert_partition_count + 1);
             for (const auto& pair : ranked)
-                if ((pair.second % o.expert_partition_count) == o.expert_partition_index)
+                if ((pair.second % o.expert_partition_count) == wantedPartition)
                     share.push_back(pair);
-            std::fprintf(stderr, "strata generate: expert partition %d/%d keeps %zu of %zu ranked pairs\n",
-                         o.expert_partition_index, o.expert_partition_count, share.size(), ranked.size());
+            std::fprintf(stderr, "strata generate: expert partition %d/%d helper keeps %zu of %zu ranked pairs\n",
+                         wantedPartition, o.expert_partition_count, share.size(), ranked.size());
             ranked = std::move(share);
         }
         std::array<std::vector<std::pair<int32_t, int32_t>>, 3> by_device;
@@ -11296,6 +11312,8 @@ int main(int argc, char** argv) {
 
     if (remote_opt && !remote_opt->init(err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
     Drive drive;
+    drive.d.cache_partition_index = o.expert_partition_index;
+    drive.d.cache_partition_count = o.expert_partition_count;
     // #731 (opt-in, STRATA_DISJOINT_ADAPT=1): the adaptive tiers leave an expert a helper GPU holds out of the primary's
     // promotion candidates (it would sit in both caches).  Asked live, from the helper's own cache (RemoteExperts::holds,
     // #854), so an expert the helper's tier swaps in or out later is followed - never a copy taken at load.
@@ -12138,6 +12156,12 @@ int main(int argc, char** argv) {
         thits.scratch = drive.d.hit_scratch;
         thits.hit_out = drive.d.hit_out;
         drive.d.host_res = host_res.data();
+        if (std::getenv("STRATA_NDNSF_EP_DIAG"))
+            std::fprintf(stderr, "NDNSF_PRIMARY_EP index=%d count=%d slot101=%d slot102=%d host101=%d host102=%d\n",
+                         o.expert_partition_index, o.expert_partition_count,
+                         (int) xcache.slot_of(18, 101), (int) xcache.slot_of(18, 102),
+                         (int) host_res[(size_t) 18 * (size_t) g.n_expert + 101],
+                         (int) host_res[(size_t) 18 * (size_t) g.n_expert + 102]);
         std::fprintf(stderr, "strata generate: token graph hit path: %lld resident experts, decided on the device\n",
                      (long long) resident);
     }
@@ -13459,8 +13483,9 @@ int main(int argc, char** argv) {
         return false;
     };
     if (o.serve) {
-        if (o.spec < 2 || o.prefill_chunk <= 0 ||
-            (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
+        const bool diagServe = std::getenv("STRATA_DIAG_ALLOW_SERVE") != nullptr;
+        if (!diagServe && (o.spec < 2 || o.prefill_chunk <= 0 ||
+            (graph_hits && (thits.d_res == nullptr || host_res.empty())))) {
             std::fprintf(stderr, "strata serve: needs --spec T and --prefill CHUNK (and a fillable "
                                  "--expert-cache; the graphed hit path additionally needs --expert-profile P)\n");
             return 2;
@@ -16701,7 +16726,7 @@ int main(int argc, char** argv) {
                     const float* u = usage_snap.data() + l * g.n_expert;
                     const int32_t* r = host_res.data() + l * g.n_expert;
                     for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                        if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
+                        if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && (o.expert_partition_count <= 1 || (e % o.expert_partition_count) == o.expert_partition_index)) cand.emplace_back(u[e], e); }
                         else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
                     }
                     if (cand.empty() || vict.empty()) continue;
@@ -16730,7 +16755,7 @@ int main(int argc, char** argv) {
                     strata::core::ExpertCache* c = cache_for_layer(l);
                     for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                         if (r[e] < 0) {
-                            if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)))
+                            if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && (o.expert_partition_count <= 1 || (e % o.expert_partition_count) == o.expert_partition_index))
                                 gcands.push_back({u[e], (int32_t) l, e});
                         } else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) {
                             gvicts.push_back({u[e], (int32_t) l, e, r[e], stn, c->slot_capacity(r[e])});
@@ -16776,7 +16801,7 @@ int main(int argc, char** argv) {
                 const float* u = usage_snap.data() + l * g.n_expert;
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
+                    if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && (o.expert_partition_count <= 1 || (e % o.expert_partition_count) == o.expert_partition_index)) cand.emplace_back(u[e], e); }
                     else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
                 }
                 if (cand.empty() || vict.empty()) continue;
@@ -17116,7 +17141,7 @@ int main(int argc, char** argv) {
                 const float* u = a_usage.data() + l * g.n_expert;
                 const int32_t* r = a_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e)) cand.emplace_back(u[e], e); }
+                    if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e) && (o.expert_partition_count <= 1 || (e % o.expert_partition_count) == o.expert_partition_index)) cand.emplace_back(u[e], e); }
                     else vict.emplace_back(u[e], e);
                 }
                 if (cand.empty() || vict.empty()) continue;
@@ -27134,7 +27159,7 @@ int main(int argc, char** argv) {
                     const float* u = usage_snap.data() + l * g.n_expert;
                     const int32_t* r = host_res.data() + l * g.n_expert;
                     for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                        if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
+                        if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && (o.expert_partition_count <= 1 || (e % o.expert_partition_count) == o.expert_partition_index)) cand.emplace_back(u[e], e); }
                         else vict.emplace_back(u[e], e);
                     }
                     if (cand.empty() || vict.empty()) continue;
@@ -27159,7 +27184,7 @@ int main(int argc, char** argv) {
                     const int32_t* r = host_res.data() + l * g.n_expert;
                     for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                         if (r[e] < 0) {
-                            if (u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)))
+                            if (u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && (o.expert_partition_count <= 1 || (e % o.expert_partition_count) == o.expert_partition_index))
                                 gcands.push_back({u[e], (int32_t) l, e});
                         } else {
                             gvicts.push_back({u[e], (int32_t) l, e, r[e], xcache.slot_capacity(r[e])});
@@ -27202,7 +27227,7 @@ int main(int argc, char** argv) {
                 const float* u = usage_snap.data() + l * g.n_expert;
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
+                    if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && (o.expert_partition_count <= 1 || (e % o.expert_partition_count) == o.expert_partition_index)) cand.emplace_back(u[e], e); }
                     else vict.emplace_back(u[e], e);
                 }
                 if (cand.empty() || vict.empty()) continue;
