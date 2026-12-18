@@ -12,6 +12,7 @@
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/ndnsf-ep-relay.hpp"
 #include <unistd.h>
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/pending_cuda_error.hpp"
@@ -909,7 +910,7 @@ Verifier::~Verifier() {
     if (arena_) cudaFree(arena_);
     if (mk_counters_) cudaFree(mk_counters_);
     if (hcount_d_) cudaFree(hcount_d_);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_tree_parent_, h_tree_anc_, h_tree_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
+    void* hosts[] = {h_gather_, h_gather_seq_, h_tok_, h_step_, h_pos_, h_commit_, h_tree_parent_, h_tree_anc_, h_tree_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
 #ifdef STRATA_WITH_LOOP
                      h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_cd_omega_};
 #else
@@ -1235,6 +1236,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
               mapped(64, (void**) &h_mk_stall_, (void**) &m_mk_stall_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
+    if (ok && NdnsfEpRelay::settings().gather) {
+        ok = mapped(K * N * sizeof(float), (void**) &h_gather_, (void**) &m_gather_) &&
+             mapped(64, (void**) &h_gather_seq_, (void**) &m_gather_seq_);
+        gather_local_.reserve(K * N);
+        gather_peer_.reserve(K * N);
+    }
 #ifdef STRATA_WITH_LOOP
     if (ok && strata::kernels::loop_adapter().loaded()) {
         const size_t cd_cap = ((size_t) T + 3u) & ~3u;   // copy_from_mapped copies multiples of 4 floats
@@ -3911,6 +3918,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
             // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
             grouped(p_ptr2, p_start2, p_counts + 2, 0, hit_out, false);
+            if (m_gather_ && T == 1 && !batch_rec_)
+                doorbell_publish(hit_out, nullptr, nullptr, K * N, 0, m_gather_, nullptr, nullptr, m_gather_seq_, cs);
             stamp(l, 22, grp);
             if (!l2pf.empty() && !device_plan_ && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_stream_on() && sh_cs_ != nullptr &&
                 ev_fork_ != nullptr && ev_join_ != nullptr) {
@@ -4841,6 +4850,7 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
                                             loop_cd_in_thinking_, h_cd_omega_);
     }
 #endif
+    if (h_gather_seq_) *static_cast<volatile uint32_t*>(h_gather_seq_) = 0;
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
@@ -5045,6 +5055,37 @@ static inline void metal_fold_nf(uint32_t nf_mask, uint32_t scan, int T, const i
 }
 #endif
 
+bool Verifier::gather_rows(int64_t layer) {
+    const auto& relay = NdnsfEpRelay::settings();
+    constexpr int slots = NdnsfEpRelay::MAX_BLOCK_EXPERTS;
+    constexpr size_t width = NdnsfEpRelay::WIDTH;
+    std::array<int64_t, slots> ids;
+    std::array<bool, slots> gpu{};
+    const int count = sink_.counts[1];
+    if (count < 0 || count > slots) return false;
+    for (int i = 0; i < count; ++i) {
+        const int slot = sink_.dst[i];
+        if (slot < 0 || slot >= slots || gpu[slot] || !relay.owns(h_ids_[slot])) return false;
+        gpu[slot] = true;
+    }
+    gather_local_.clear();
+    for (int i = 0; i < slots; ++i) {
+        if (h_ids_[i] < 0 || h_ids_[i] >= g_->n_expert) return false;
+        ids[i] = (layer << 32) | h_ids_[i];
+        if (!relay.owns(h_ids_[i])) continue;
+        const float* row = (gpu[i] ? h_gather_ : h_ymiss_) + i * width;
+        gather_local_.insert(gather_local_.end(), row, row + width);
+    }
+    if (!relay.exchange(ids.data(), slots, 1, gather_local_, gather_peer_)) return false;
+    size_t offset = 0;
+    for (int i = 0; i < slots; ++i) {
+        if (relay.owns(h_ids_[i])) continue;
+        std::copy_n(gather_peer_.data() + offset, width, h_ymiss_ + i * width);
+        offset += width;
+    }
+    return true;
+}
+
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err) {
     const bool measure = spec_measure_;
@@ -5092,6 +5133,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     last_batch_ = false;
+    if (h_gather_ && (T != 1 || !pool || ar_on() || device_plan_ || device_hits_active() ||
+                      remote_opt_ || peer_ || ss_->k != NdnsfEpRelay::MAX_BLOCK_EXPERTS ||
+                      g_->n_embd != NdnsfEpRelay::WIDTH || g_->n_expert > 256)) {
+        err = "verify: gather requires single-token host-planned EP";
+        return false;
+    }
     split_logits_materialized_ = false;
 #ifdef STRATA_WITH_LOOP
     // a cyclic split: which hop of the itinerary this call runs (the caller enters at the first)
@@ -5429,6 +5476,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         set_plan_slot(grp);
         sink_.want_flag = (k == 0 && do_ple) ? 0u : want;
         sink_.peer_signals_flag = false;
+        sink_.gather_ready = false;
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window: the CPU experts of layer", l);
         if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
@@ -5458,6 +5506,21 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             std::atomic_thread_fence(std::memory_order_seq_cst);
             *(volatile uint32_t*) h_flagA_ = want;
             raise_flag_b_ordered(want);   // behind any copy still queued from an earlier layer
+        }
+        if (h_gather_) {
+            const auto* ready = static_cast<volatile uint32_t*>(h_gather_seq_);
+            while (sink_.gather_ready && *ready < want) {
+                strata_cpu_pause();
+                if ((++spins & 1023u) == 0 && Clock::now() - b > verify_timeout) break;
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (!sink_.gather_ready || *ready != want || !gather_rows(l)) {
+                err = "verify: contribution exchange failed at layer " + std::to_string(l);
+                (void) release_gpu_waits(5000);
+                return false;
+            }
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            strata_store_fence();
         }
         // Layer 1's pre(1, 0) copies h_ple_ -> ple_ after Layer 0's wait_flag_ge(m_flag_, 1).
         // By collecting PLE here at k == 0 (after publishing flagA/flagB for Layer 0 so the GPU can run

@@ -436,6 +436,7 @@ struct GpuPlanSink {
     bool device_hits_only = false;   ///< STRATA_VERIFY_DEVICE_HITS=1: GPU built its own hit plan; host only marks kind[]
     uint32_t want_flag = 0;          ///< direct GPU-to-GPU: flag value to signal upon peer completion
     bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
+    bool gather_ready = false;     ///< host pool completed all rows for this layer
 };
 
 /// Verifier::set_pcie_balance: a verify window's costs, fitted to each layer's measured times (ms, least squares with

@@ -49,7 +49,9 @@ struct NdnsfEpRelay
       const auto* noAdmission = std::getenv("STRATA_NDNSF_EP_NO_ADMISSION");
       const auto* strict = std::getenv("STRATA_NDNSF_EP_TRUE_EP");
       relay.strict = strict && std::string_view(strict) == "1";
-      relay.requested = relay.strict || main || worker || layer;
+      const auto* gather = std::getenv("STRATA_NDNSF_EP_GATHER");
+      relay.gather = gather && std::string_view(gather) == "1";
+      relay.requested = relay.gather || relay.strict || main || worker || layer;
       relay.block = block != nullptr && block[0] == '1';
       relay.mainFd = readNumber(main);
       relay.remoteFd = readNumber(worker);
@@ -73,9 +75,11 @@ struct NdnsfEpRelay
 
   bool valid() const
   {
+    if (gather && (!strict || !noAdmission || layer != -1 || partitionCount != 2 || remoteRole))
+      return false;
     if (strict && (!block || partitionCount < 2 || partitionCount > 256 ||
                    partitionIndex < 0 || partitionIndex >= partitionCount ||
-                   (partitionIndex != 0) != remoteRole ||
+                   (!gather && partitionIndex != 0) != remoteRole ||
                    peerComputes == remoteRole || std::getenv("STRATA_NDNSF_EP_NO_HELPER")))
       return false;
     return (layer >= 0 || layer == -1) && mainFd != remoteFd && socketOk(mainFd) && socketOk(remoteFd);
@@ -107,6 +111,7 @@ struct NdnsfEpRelay
     return true;
   }
 
+  bool gather = false;       ///< both partitions run the trunk and exchange only their own output rows
   bool strict = false;
   bool requested = false;
   bool block = false;
@@ -136,6 +141,34 @@ struct NdnsfEpRelay
   // activation row and the original expert ID. The dense decode IDs stay unchanged.
   static constexpr std::int64_t PROMPT = 1LL << 62;
   static constexpr std::size_t MAX_ROUTES = MAX_BLOCK_ROWS * MAX_BLOCK_EXPERTS;
+
+  // The local Linux relay uses little-endian int64 and FP32. The high bit
+  // separates this frame from an activation dispatch, even for empty shares.
+  bool exchange(const std::int64_t* ids, std::size_t routes, std::size_t rows,
+                const std::vector<float>& local, std::vector<float>& peer) const
+  {
+    static_assert(sizeof(float) == 4 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
+    if (!gather || !ids || !rows || rows > MAX_BLOCK_ROWS || routes != rows * MAX_BLOCK_EXPERTS)
+      return false;
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < routes; ++i)
+      count += owns(ids[i] & 255);
+    if (local.size() != count * WIDTH) return false;
+    const std::array<std::uint64_t, 2> header{routes | (1ULL << 63), rows};
+    const auto idBytes = routes * sizeof(*ids);
+    std::array<std::uint64_t, 2> reply;
+    std::array<std::int64_t, MAX_ROUTES> echoed;
+    if (!writeAll(mainFd, header.data(), HEADER_BYTES) || !writeAll(mainFd, ids, idBytes) ||
+        !writeAll(mainFd, local.data(), local.size() * sizeof(float)) ||
+        !readAll(remoteFd, reply.data(), HEADER_BYTES) || reply != header ||
+        !readAll(remoteFd, echoed.data(), idBytes) || std::memcmp(ids, echoed.data(), idBytes))
+      return false;
+    peer.resize((routes - count) * WIDTH);
+    if (!readAll(remoteFd, peer.data(), peer.size() * sizeof(float))) return false;
+    for (const auto value : peer)
+      if (!std::isfinite(value)) return false;
+    return true;
+  }
 
   struct BlockFrame
   {

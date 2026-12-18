@@ -133,7 +133,7 @@ static bool computeBlock(const core::ExpertCache& cache, const core::ExpertSourc
                         cudaMemcpyDeviceToHost, s) != cudaSuccess ||
         cudaStreamSynchronize(s) != cudaSuccess || !finite(grouped))
         return fail(error, "prompt kernel or readback failed");
-    if (relay.remoteRole)
+    if (relay.remoteRole || relay.gather)
         std::fprintf(stderr, "NDNSF_EP_PROMPT_PEER layer=%lld start=%lld rows=%zu hot=%zu cold=%zu\n",
                      (long long)layer, (long long)((prefix >> 16) & 65535), input.rows, hot, count - hot);
     output.experts = count;
@@ -172,6 +172,7 @@ bool dispatchExpertLayer(const core::ExpertCache& cache, const core::ExpertSourc
             return fail(error, "cannot read prompt routes");
         const auto prefix = Relay::PROMPT | (layer << 32) | ((first + start) << 16);
         Block input[2], result[2];
+        std::array<int64_t, Relay::MAX_ROUTES> orderedIds;
         std::vector<size_t> destination[2];
         for (size_t r = 0; r < n; ++r) {
             bool added[2]{};
@@ -183,9 +184,11 @@ bool dispatchExpertLayer(const core::ExpertCache& cache, const core::ExpertSourc
                     return fail(error, "invalid or duplicate prompt expert");
                 seen.set(expert);
                 const int side = relay.owns(expert) ? 0 : 1;
+                if (relay.gather) orderedIds[index] = prefix | (r << 8) | expert;
                 auto& block = input[side];
                 if (!added[side]) {
-                    block.values.insert(block.values.end(), x.begin() + r * width, x.begin() + (r + 1) * width);
+                    if (!relay.gather || side == 0)
+                        block.values.insert(block.values.end(), x.begin() + r * width, x.begin() + (r + 1) * width);
                     ++block.rows;
                     added[side] = true;
                 }
@@ -194,15 +197,18 @@ bool dispatchExpertLayer(const core::ExpertCache& cache, const core::ExpertSourc
             }
         }
         const auto& peer = input[1];
-        if (peer.experts && !Relay::writeBlock(relay.mainFd, peer))
+        if (!relay.gather && peer.experts && !Relay::writeBlock(relay.mainFd, peer))
             return fail(error, "prompt dispatch failed");
         if (input[0].experts && !computeBlock(cache, source, input[0], result[0], s, error, resident))
             return false;
-        if (peer.experts && (!Relay::readBlock(relay.remoteFd, result[1], peer.experts * width) ||
+        if (relay.gather) {
+            if (!relay.exchange(orderedIds.data(), n * top, n, result[0].values, result[1].values))
+                return fail(error, "prompt gather failed");
+        } else if (peer.experts && (!Relay::readBlock(relay.remoteFd, result[1], peer.experts * width) ||
             result[1].rows != peer.rows || result[1].experts != peer.experts ||
             result[1].ids != peer.ids || !finite(result[1].values)))
             return fail(error, "invalid prompt return");
-        peerBlocks += peer.experts != 0;
+        peerBlocks += relay.gather || peer.experts != 0;
         peerRows += peer.rows;
         peerRoutes += peer.experts;
         std::vector<float> ordered(n * top * width);

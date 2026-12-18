@@ -47832,6 +47832,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_NDNSF_EP_GATHER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ndnsf-ep-relay.hpp",
+     "line": 52,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Two-provider NDNSF EP only. Both authorized trunks exchange ordered local expert contributions.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_NDNSF_EP_LAYER",
    "backends": [
     "cuda-hip"

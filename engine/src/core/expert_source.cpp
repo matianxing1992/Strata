@@ -6157,6 +6157,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const int64_t e = ids[i];
         if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;
     }
+    if (ndnsf_ep.gather && d.plan) d.plan->gather_ready = true;
     d.multi_misses += njobs;
     ++d.layers;
     d.experts += n_tok * k;

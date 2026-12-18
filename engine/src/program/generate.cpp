@@ -5316,6 +5316,8 @@ int main(int argc, char** argv) {
     // required. The peer/remote-opt combinations stay out of scope.
     const bool two_role = o.expert_partition_count > 1;
     if (ndnsf_ep.requested && (!ndnsf_ep.valid() || !o.serve ||
+        (ndnsf_ep.gather && (!split_devs.empty() || !o.layer_split.empty() || o.batch != 0 ||
+                             o.pipeline_windows > 0 || !o.mtp.empty())) ||
         (ndnsf_ep.strict && (ndnsf_ep.partitionIndex != o.expert_partition_index ||
                              ndnsf_ep.partitionCount != o.expert_partition_count ||
                              ndnsf_ep.partitionCount > strata::core::kCompiledGeometry.n_expert ||

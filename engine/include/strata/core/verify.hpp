@@ -910,6 +910,13 @@ private:
     bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
     std::function<bool(cudaStream_t, std::string&)> pre_launch_;   // set_pre_launch
     int groups_[strata::kernels::kVerifyLongT + 1] = {};
+    // A graph publishes its local GPU rows before waiting for the peer.
+    float* h_gather_ = nullptr;
+    float* m_gather_ = nullptr;
+    uint32_t* h_gather_seq_ = nullptr;
+    uint32_t* m_gather_seq_ = nullptr;
+    std::vector<float> gather_local_, gather_peer_;
+    bool gather_rows(int64_t layer);
     float* h_ymiss_ = nullptr;   float* m_ymiss_ = nullptr;     // T * k * n_embd
     PeerExperts* peer_ = nullptr;
     int parity_ = 0;

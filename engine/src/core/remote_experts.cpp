@@ -149,7 +149,7 @@ void RemoteExperts::close() {
         ::shutdown(relay.remoteFd, SHUT_RDWR);
         worker_->cv.notify_all();
         if (worker_->thread.joinable()) worker_->thread.join();
-        if (relay.remoteRole) {
+        if (relay.remoteRole || relay.gather) {
             for (size_t l = 0; l < worker_->coverage.size(); ++l) {
                 const auto& c = worker_->coverage[l];
                 std::fprintf(stderr, "NDNSF_EP_COVERAGE layer=%zu blocks=%llu hot=%llu cold=%llu mixed=%llu cpu=%llu\n",
@@ -157,7 +157,8 @@ void RemoteExperts::close() {
                              (unsigned long long)c.cold, (unsigned long long)c.mixed,
                              (unsigned long long)c.cpu);
             }
-        } else if (relay.strict) {
+        }
+        if (relay.strict && !relay.remoteRole) {
             for (size_t l = 0; l < worker_->coverage.size(); ++l) {
                 const auto& c = worker_->coverage[l];
                 std::fprintf(stderr, "NDNSF_EP_ROUTING layer=%zu blocks=%llu slots=%llu peer=%llu\n",
@@ -377,6 +378,11 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         auto worker = std::make_unique<RelayWorkerState>();
         RelayWorkerState* const w = worker.get();
         w->coverage.resize(static_cast<size_t>(layers));
+        if (NdnsfEpRelay::settings().gather) {
+            // The verifier hands off local rows after the GPU plan completes.
+            worker_ = std::move(worker);
+            return true;
+        }
         w->thread = std::thread([this, w, prompt]() {
             const auto& relay = NdnsfEpRelay::settings();
             const auto& lay = strata::kernels::cpu::expert_layout();
@@ -809,6 +815,30 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
                     return false;
                 }
                 if (!relay.owns(ids[i])) ++coverage.peer;
+            }
+            if (relay.gather) {
+                if (n_tok != 1 || !primary_res || !kind) {
+                    err = "NDNSF EP: gather requires a single-token host plan";
+                    return false;
+                }
+                ++coverage.blocks;
+                bool hot = false, cold = false;
+                for (int64_t i = 0; i < n; ++i) {
+                    if (!relay.owns(ids[i])) {
+                        owned_[i] = 1;
+                        continue;
+                    }
+                    if (kind[i] == 0) {
+                        ++coverage.hot;
+                        hot = true;
+                    } else {
+                        ++coverage.cold;
+                        cold = true;
+                        if (kind[i] == -1) ++coverage.cpu;
+                    }
+                }
+                coverage.mixed += hot && cold;
+                return true;
             }
             if (chosenCount) ++coverage.blocks;
         }
